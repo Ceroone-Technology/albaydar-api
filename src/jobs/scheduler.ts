@@ -4,6 +4,7 @@ import { logger } from '../lib/logger';
 import { liberarAtascados, procesarOutbox } from '../correo/outbox';
 import { recordatoriosPago, vencerReservas } from '../modules/reservas/reservas.service';
 import { caducarPropuestas, recordatoriosEntrevista, recordatoriosPropuesta } from './recordatorios';
+import { procesarCalendario } from '../modules/calendario/sincronizacion';
 
 /**
  * Ejecuta una tarea solo si esta instancia consigue el candado de Postgres.
@@ -35,6 +36,16 @@ export function arrancarTareas(): () => void {
         if (r.enviados || r.fallidos) logger.info(r, 'Correos procesados');
       }),
     ),
+    // Google Calendar (B1): eventos de las entrevistadoras, cada 20 segundos. Lleva su propio
+    // candado (también lo usa el aviso inmediato tras citar o elegir).
+    cron.schedule('*/20 * * * * *', async () => {
+      try {
+        const r = await procesarCalendario();
+        if (r.fallidas) logger.warn(r, 'Google Calendar: propuestas pendientes de reintento');
+      } catch (err) {
+        logger.error({ err, tarea: 'calendario' }, 'Fallo en tarea programada');
+      }
+    }),
     // Recordatorios y caducidades: cada 10 minutos
     cron.schedule('*/10 * * * *', () =>
       conCandado('recordatorios', async () => {

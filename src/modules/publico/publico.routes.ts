@@ -11,6 +11,7 @@ import * as documentosSrv from '../documentos/documentos.service';
 import { matriculaPublicaRouter } from '../matricula/matricula.routes';
 import * as solicitudesSrv from '../solicitudes/solicitudes.service';
 import { completarBody, solicitudPublicaBody, tokenParam } from '../solicitudes/solicitudes.schemas';
+import { despertarCalendario } from '../calendario/sincronizacion';
 
 /**
  * Rutas sin login para la familia:
@@ -66,7 +67,8 @@ publicoRouter.patch('/solicitudes/completar/:token', limiteEnvio, validate({ par
 
 // ── Cita ────────────────────────────────────────────────────────────────────
 
-const elegirBody = z.object({ huecoId: z.string().uuid() });
+/** La hora elegida entre los huecos libres (GET /citas/:token/huecos). */
+const elegirBody = z.object({ inicio: z.iso.datetime({ offset: true, error: 'Fecha y hora no válidas.' }) });
 const otraFranjaBody = z.object({
   franja: z.string().trim().max(500).optional().nullable(),
   prefiereLlamada: z.boolean().default(false),
@@ -76,20 +78,31 @@ publicoRouter.get('/citas/:token', limiteEnlace, validate({ params: tokenParam }
   res.json(await citacion.verCita(v<typeof tokenParam>(req, 'params').token));
 });
 
+/** Los huecos libres para elegir (jornada, sala y calendario de las entrevistadoras; B1, 25/11/2026). */
+publicoRouter.get('/citas/:token/huecos', limiteEnlace, validate({ params: tokenParam }), async (req, res) => {
+  res.json(await citacion.huecosFamilia(v<typeof tokenParam>(req, 'params').token));
+});
+
 publicoRouter.post('/citas/:token/elegir', limiteEnlace, validate({ params: tokenParam, body: elegirBody }), async (req, res) => {
-  res.json(await citacion.elegir(v<typeof tokenParam>(req, 'params').token, v<typeof elegirBody>(req, 'body').huecoId));
+  const r = await citacion.elegir(v<typeof tokenParam>(req, 'params').token, v<typeof elegirBody>(req, 'body').inicio);
+  despertarCalendario();
+  res.json(r);
 });
 
 const cancelarCitaBody = z.object({ motivo: z.string().trim().max(500).optional().nullable() });
 
 /** La familia cancela su cita confirmada (desde el recordatorio del día antes o su enlace). */
 publicoRouter.post('/citas/:token/cancelar', limiteEnlace, validate({ params: tokenParam, body: cancelarCitaBody }), async (req, res) => {
-  res.json(await citacion.cancelarPorFamilia(v<typeof tokenParam>(req, 'params').token, v<typeof cancelarCitaBody>(req, 'body').motivo ?? null));
+  const r = await citacion.cancelarPorFamilia(v<typeof tokenParam>(req, 'params').token, v<typeof cancelarCitaBody>(req, 'body').motivo ?? null);
+  despertarCalendario();
+  res.json(r);
 });
 
 publicoRouter.post('/citas/:token/otra-franja', limiteEnlace, validate({ params: tokenParam, body: otraFranjaBody }), async (req, res) => {
   const b = v<typeof otraFranjaBody>(req, 'body');
-  res.json(await citacion.pedirOtraFranja(v<typeof tokenParam>(req, 'params').token, b.franja ?? null, b.prefiereLlamada));
+  const r = await citacion.pedirOtraFranja(v<typeof tokenParam>(req, 'params').token, b.franja ?? null, b.prefiereLlamada);
+  despertarCalendario();
+  res.json(r);
 });
 
 /** "Añadir a mi calendario" → entrevista-albaydar.ics */

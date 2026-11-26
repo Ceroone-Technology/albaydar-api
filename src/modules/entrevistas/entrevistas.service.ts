@@ -19,6 +19,7 @@ import { cambiarEstado, datosCorreo, obtenerSolicitud, registrarEvento } from '.
 import { ETIQUETA_ESTADO_ENTREVISTA, ETIQUETA_FAMILIA_VIA } from '../solicitudes/dominio';
 import { adjuntoIcs, cancelarEntrevista, liberarFranjas } from '../citacion/citacion.service';
 import { combinarFicha, erroresFicha, faltanParaRealizada, fichaEntrada } from './ficha';
+import { entrevistadorasDePropuestas } from '../calendario/calendario.service';
 
 const fecha = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const lista = <T extends readonly [string, ...string[]]>(v: T) =>
@@ -89,6 +90,14 @@ export async function listar(q: z.infer<typeof listarEntrevistasQuery>) {
       : [],
   );
 
+  // Quién entrevista (Google Calendar, B1): las de la propuesta; sin ellas, el equipo directivo.
+  const propuestaIds = filas.map((f) => f.e.propuestaId).filter((x): x is string => !!x);
+  const quienes = await entrevistadorasDePropuestas(propuestaIds);
+  const con = (propuestaId: string | null) => {
+    const lista = (propuestaId && quienes.get(propuestaId)) || [];
+    return { entrevistadoras: lista, con: lista.length ? lista.map((x) => x.nombre).join(', ') : CENTRO.entrevista.con };
+  };
+
   const items = filas.map(({ e, s, via }) => ({
     id: e.id,
     tipo: 'entrevista' as const,
@@ -103,7 +112,7 @@ export async function listar(q: z.infer<typeof listarEntrevistasQuery>) {
     telefono: s.telefono,
     via: ETIQUETA_FAMILIA_VIA[via.familia],
     curso: `${via.curso}º`,
-    con: CENTRO.entrevista.con,
+    ...con(e.propuestaId),
     lugar: e.lugar,
     modalidad: e.modalidad,
     notasRecibidas: conNotas.has(s.id),
@@ -126,6 +135,7 @@ export async function listar(q: z.infer<typeof listarEntrevistasQuery>) {
       .innerJoin(vias, eq(vias.id, solicitudes.viaId))
       .where(and(eq(franjasAgenda.estado, 'RESERVADA'), eq(propuestasCita.estado, 'PENDIENTE'), gte(franjasAgenda.inicio, ini), lt(franjasAgenda.inicio, fin), ...filtrosSolicitud))
       .orderBy(asc(franjasAgenda.inicio));
+    const quienesP = await entrevistadorasDePropuestas([...new Set(ps.map((x) => x.p.id))]);
     pendientes = ps.map(({ hueco, p, s, via }) => ({
       id: `${p.id}:${hueco.id}`,
       tipo: 'propuesta' as const,
@@ -139,7 +149,8 @@ export async function listar(q: z.infer<typeof listarEntrevistasQuery>) {
       familia: s.tutorNombre,
       via: ETIQUETA_FAMILIA_VIA[via.familia],
       curso: `${via.curso}º`,
-      con: CENTRO.entrevista.con,
+      entrevistadoras: quienesP.get(p.id) ?? [],
+      con: (quienesP.get(p.id) ?? []).map((x) => x.nombre).join(', ') || CENTRO.entrevista.con,
       lugar: CENTRO.entrevista.lugar,
       solicitud: { id: s.id, codigo: s.codigo, estado: s.estado },
     }));

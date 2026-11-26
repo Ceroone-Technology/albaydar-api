@@ -28,6 +28,16 @@ export const agendaConfigSchema = z
     permitirMismoDia: z.boolean().default(false),
     /** Fechas sin entrevistas (festivos, claustros…), AAAA-MM-DD. */
     diasNoLectivos: z.array(z.string().regex(/^\d{4}-\d{2}-\d{2}$/)).default([]),
+    /**
+     * Cuántos días hacia delante puede elegir la familia (B1, 25/11/2026: la familia elige entre
+     * los huecos libres de las entrevistadoras). De serie, 3 semanas.
+     */
+    diasParaElegir: z.number().int().min(1).max(90).default(21),
+    /**
+     * Título de los eventos con los que cada entrevistadora marca en su Google Calendar cuándo
+     * puede entrevistar (B1, 25/11/2026). Sin ellos, con ella no se ofrece ninguna hora.
+     */
+    tituloDisponibilidad: z.string().trim().min(3, 'Escribe el título de los eventos.').max(100).default('Disponible para entrevistas'),
   })
   .refine((c) => aMin(c.horaFin) > aMin(c.horaInicio), { message: 'La hora de fin debe ser posterior a la de inicio.', path: ['horaFin'] })
   .refine((c) => c.duraciones.includes(c.duracionPorDefecto), { message: 'La duración por defecto debe estar entre las permitidas.', path: ['duracionPorDefecto'] });
@@ -49,6 +59,8 @@ export const AGENDA_POR_DEFECTO: AgendaConfig = {
   antelacionMinHoras: 2,
   permitirMismoDia: false,
   diasNoLectivos: [],
+  diasParaElegir: 21,
+  tituloDisponibilidad: 'Disponible para entrevistas',
 };
 
 export async function agendaConfig(tx: Tx = db): Promise<AgendaConfig> {

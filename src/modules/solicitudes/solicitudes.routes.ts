@@ -23,13 +23,14 @@ import {
   respuestasVistasBody,
   solicitudInternaBody,
 } from './solicitudes.schemas';
+import { despertarCalendario } from '../calendario/sincronizacion';
 
 const citarBody = z.object({
-  /** Horas de inicio elegidas en la disponibilidad (ISO 8601). */
-  inicios: z.array(z.iso.datetime({ offset: true, error: 'Fecha y hora no válidas.' })).min(1, 'Selecciona al menos una fecha.').max(3, 'Máximo 3 fechas.'),
   /** Una de las duraciones de la agenda (30, 45 o 60 minutos de serie). */
   duracion: z.number().int().optional(),
   mensaje: z.string().trim().max(1000).optional().nullable(),
+  /** Quién hace la entrevista (Google Calendar, B1): entrevistadoras de Configuración. Sin ellas, «Equipo directivo». */
+  entrevistadores: z.array(z.string().uuid('Entrevistadora no válida.')).max(10, 'Como mucho 10 entrevistadoras.').optional(),
 });
 
 export const solicitudesRouter = Router();
@@ -98,15 +99,19 @@ solicitudesRouter.post('/:id/pedir-completar', gestion, validate({ params: idPar
   res.json(await srv.pedirQueComplete(v<typeof idParam>(req, 'params').id, v<typeof pedirCompletarBody>(req, 'body'), req.user!.id));
 });
 
-/** "Citar a entrevista": propone de 1 a 3 huecos y envía el enlace a la familia. */
+/** "Citar a entrevista": envía a la familia el enlace para elegir día y hora (B1, 25/11/2026). */
 solicitudesRouter.post('/:id/citar', gestion, validate({ params: idParam, body: citarBody }), async (req, res) => {
   const b = v<typeof citarBody>(req, 'body');
-  res.status(201).json(await citacion.proponer(v<typeof idParam>(req, 'params').id, { inicios: b.inicios, duracion: b.duracion, mensaje: b.mensaje }, req.user!.id));
+  const r = await citacion.proponer(v<typeof idParam>(req, 'params').id, { duracion: b.duracion, mensaje: b.mensaje, entrevistadores: b.entrevistadores }, req.user!.id);
+  despertarCalendario();
+  res.status(201).json(r);
 });
 
 /** «¿Ya tuvo entrevista? Sí»: registra la entrevista hecha fuera de la plataforma y pasa a decisión. */
 solicitudesRouter.post('/:id/entrevista-previa', gestion, validate({ params: idParam, body: citacion.entrevistaPreviaBody }), async (req, res) => {
-  res.status(201).json(await citacion.registrarEntrevistaPrevia(v<typeof idParam>(req, 'params').id, v<typeof citacion.entrevistaPreviaBody>(req, 'body'), req.user!.id));
+  const r = await citacion.registrarEntrevistaPrevia(v<typeof idParam>(req, 'params').id, v<typeof citacion.entrevistaPreviaBody>(req, 'body'), req.user!.id);
+  despertarCalendario();
+  res.status(201).json(r);
 });
 
 /** Vista previa del correo de la decisión con los datos reales de la familia. No cambia nada. */

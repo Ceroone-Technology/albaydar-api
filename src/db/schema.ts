@@ -330,12 +330,24 @@ export const plazasCiclo = pgTable(
  * se asignan como responsables de una solicitud junto al personal. El correo, si se tiene, servirá
  * para su calendario (B1).
  */
+export const accesoCalendarioEnum = pgEnum('acceso_calendario', ['ESCRITURA', 'LECTURA', 'SOLO_OCUPADO', 'SIN_ACCESO', 'ERROR']);
+
 export const entrevistadores = pgTable('entrevistadores', {
   id: uuid('id').primaryKey().defaultRandom(),
   nombre: text('nombre').notNull(),
   email: text('email'),
   activo: boolean('activo').notNull().default(true),
   orden: integer('orden').notNull().default(0),
+  /**
+   * Google Calendar (B1, 24/11/2026): el ID de su calendario (su correo de Google o
+   * «…@group.calendar.google.com»). Sin él, no se mira su calendario.
+   */
+  calendarioId: text('calendario_id'),
+  /** Resultado de la última comprobación («Probar conexión»); null = sin comprobar. */
+  calendarioAcceso: accesoCalendarioEnum('calendario_acceso'),
+  calendarioComprobadoEn: ts('calendario_comprobado_en'),
+  /** Si la comprobación falló, por qué (en español, para secretaría). */
+  calendarioError: text('calendario_error'),
   createdAt: creado(),
 });
 
@@ -510,6 +522,23 @@ export const propuestasCita = pgTable(
 );
 
 /**
+ * Quién hace la entrevista de cada propuesta (Google Calendar, B1, 24/11/2026): se eligen al citar
+ * (de partida, las entrevistadoras responsables de la solicitud). Sin filas: «Equipo directivo».
+ */
+export const propuestaEntrevistadores = pgTable(
+  'propuesta_entrevistadores',
+  {
+    propuestaId: uuid('propuesta_id')
+      .notNull()
+      .references(() => propuestasCita.id, { onDelete: 'cascade' }),
+    entrevistadorId: uuid('entrevistador_id')
+      .notNull()
+      .references(() => entrevistadores.id),
+  },
+  (t) => [primaryKey({ columns: [t.propuestaId, t.entrevistadorId] }), index('propuesta_entrevistadores_entrevistador_idx').on(t.entrevistadorId)],
+);
+
+/**
  * Franjas ocupadas de la agenda del equipo directivo.
  * Restricción EXCLUDE (en la migración): dos franjas activas nunca se solapan,
  * así que es imposible dar la misma hora a dos familias aunque lo intenten a la vez.
@@ -536,6 +565,49 @@ export const franjasAgenda = pgTable(
     check('franjas_rango_chk', sql`${t.fin} > ${t.inicio}`),
   ],
 );
+
+/**
+ * Google Calendar (B1, 24/11/2026): el evento que la plataforma tiene puesto en el calendario de
+ * cada entrevistadora por cada fecha de una propuesta (provisional mientras la familia decide;
+ * definitivo, la elegida). Se borra con la franja liberada.
+ */
+export const eventosCalendario = pgTable(
+  'eventos_calendario',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    propuestaId: uuid('propuesta_id')
+      .notNull()
+      .references(() => propuestasCita.id, { onDelete: 'cascade' }),
+    franjaId: uuid('franja_id')
+      .notNull()
+      .references(() => franjasAgenda.id, { onDelete: 'cascade' }),
+    entrevistadorId: uuid('entrevistador_id')
+      .notNull()
+      .references(() => entrevistadores.id),
+    /** En qué calendario está (si la entrevistadora cambia de calendario, se mueve). */
+    calendarioId: text('calendario_id').notNull(),
+    googleEventoId: text('google_evento_id').notNull(),
+    /** Huella de lo que se mandó (título, horas, provisional…): si cambia, se actualiza. */
+    firma: text('firma').notNull(),
+    createdAt: creado(),
+    updatedAt: actualizado(),
+  },
+  (t) => [unique('eventos_calendario_franja_entrevistador_uq').on(t.franjaId, t.entrevistadorId), index('eventos_calendario_propuesta_idx').on(t.propuestaId)],
+);
+
+/**
+ * Cola de propuestas cuyos eventos de Google hay que revisar. La llena un disparador de la base de
+ * datos al cambiar sus franjas o sus entrevistadoras; la vacía la tarea de calendario, con reintentos.
+ */
+export const calendarioPendientes = pgTable('calendario_pendientes', {
+  propuestaId: uuid('propuesta_id')
+    .primaryKey()
+    .references(() => propuestasCita.id, { onDelete: 'cascade' }),
+  pedidaEn: ts('pedida_en').notNull().defaultNow(),
+  intentos: integer('intentos').notNull().default(0),
+  proximoIntento: ts('proximo_intento').notNull().defaultNow(),
+  ultimoError: text('ultimo_error'),
+});
 
 export const entrevistas = pgTable(
   'entrevistas',

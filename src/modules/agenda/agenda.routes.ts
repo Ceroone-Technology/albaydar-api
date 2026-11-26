@@ -17,7 +17,16 @@ const editar = requirePermiso('entrevistas.editar');
  */
 agendaRouter.get('/disponibilidad', ver, validate({ query: srv.rangoQuery }), async (req, res) => {
   const q = v<typeof srv.rangoQuery>(req, 'query');
-  res.json(await srv.disponibilidad(q.desde, q.hasta, q.duracion));
+  res.json(await srv.disponibilidad(q.desde, q.hasta, q.duracion, q.entrevistadores));
+});
+
+/**
+ * Panel «Citar» (B1, 25/11/2026): lo que verá la familia, cuántos huecos libres tiene cada día
+ * del plazo para las entrevistadoras elegidas. GET /api/agenda/ventana?duracion=45&entrevistadores=<id>,<id>
+ */
+agendaRouter.get('/ventana', ver, validate({ query: srv.ventanaQuery }), async (req, res) => {
+  const q = v<typeof srv.ventanaQuery>(req, 'query');
+  res.json(await srv.ventana(q.entrevistadores, q.duracion));
 });
 
 /** Qué ocupa la agenda: reservas de propuestas, entrevistas y bloqueos. */

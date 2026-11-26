@@ -100,6 +100,17 @@ const schema = z.object({
   /** Solo para probar contra un S3 compatible (MinIO); en AWS no se indica. */
   S3_ENDPOINT: z.string().url().optional().or(z.literal('').transform(() => undefined)),
   UPLOAD_MAX_MB: z.coerce.number().positive().default(10),
+
+  /**
+   * Google Calendar (B1, 24/11/2026). Sin credenciales, la plataforma funciona como siempre (sin
+   * calendarios). Las credenciales son el JSON de la clave de una cuenta de servicio: en el
+   * servidor, tal cual o en base64 (SSM); en local, mejor un fichero fuera del repositorio.
+   * Con delegación (Workspace del centro), la cuenta de servicio entra en nombre de cada
+   * entrevistadora; sin ella, cada una comparte su calendario con la cuenta de servicio.
+   */
+  GOOGLE_CALENDAR_CREDENCIALES: z.string().optional().transform((v) => v?.trim() || undefined),
+  GOOGLE_CALENDAR_CREDENCIALES_FICHERO: z.string().optional().transform((v) => v?.trim() || undefined),
+  GOOGLE_CALENDAR_DELEGACION: bool,
 })
   .refine((e) => e.STORAGE !== 's3' || !!e.S3_BUCKET, { message: 'Con STORAGE=s3 hay que indicar S3_BUCKET.', path: ['S3_BUCKET'] })
   .superRefine((e, ctx) => {

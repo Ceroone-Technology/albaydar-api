@@ -6,13 +6,23 @@ import { db, type Tx } from '../../lib/db';
 import { badRequest, codigoPg, conflict, notFound } from '../../lib/errors';
 import { diaLargo, diaSiguiente, diasEntre, fechaLocal, franja, hora, horaLocalAUtc, sumarMin } from '../../lib/fechas';
 import { aMin, agendaConfig, type AgendaConfig } from '../ajustes/ajustes.service';
+import { entrevistadorasParaCitar, ocupadoEntrevistadoras, quienesNoPueden, unirNombres } from '../calendario/calendario.service';
 
 const fecha = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Fecha AAAA-MM-DD.');
 const horaHM = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Hora HH:MM.');
 
+/** «id,id»: las entrevistadoras de la cita (Google Calendar, B1). */
+const listaEntrevistadoras = z
+  .string()
+  .optional()
+  .transform((v) => (v ? v.split(',').map((x) => x.trim()).filter(Boolean) : []))
+  .pipe(z.array(z.string().uuid('Entrevistadora no válida.')).max(10, 'Como mucho 10 entrevistadoras.'));
+
 export const rangoQuery = z
-  .object({ desde: fecha, hasta: fecha, duracion: z.coerce.number().int().optional() })
+  .object({ desde: fecha, hasta: fecha, duracion: z.coerce.number().int().optional(), entrevistadores: listaEntrevistadoras })
   .refine((r) => r.desde <= r.hasta, 'El rango de fechas no es válido.');
+
+
 
 export const bloqueoBody = z.object({
   fecha,
@@ -63,18 +73,31 @@ export function dentroDeJornada(inicio: Date, fin: Date, cfg: AgendaConfig): str
  * Disponibilidad del equipo directivo: horas de inicio posibles cada `pasoMin`,
  * dentro de la jornada, menos lo ya reservado, confirmado o bloqueado.
  * Devuelve también las no disponibles para pintarlas como "Ocupado" (como en el mockup).
+ *
+ * Con entrevistadoras (Google Calendar, B1): también lo que tienen ocupado en su calendario.
+ * La agenda de la plataforma sigue siendo una sola (una sala): dos entrevistas nunca coinciden.
  */
-export async function disponibilidad(desde: string, hasta: string, duracionPedida?: number) {
+export async function disponibilidad(
+  desde: string,
+  hasta: string,
+  duracionPedida?: number,
+  entrevistadorIds: string[] = [],
+  /** Al cambiar la fecha, su propia cita no cuenta como ocupada. */
+  opciones: { excluirPropuestaId?: string } = {},
+) {
   const cfg = await agendaConfig();
   const duracion = duracionPedida ?? cfg.duracionPorDefecto;
   if (!cfg.duraciones.includes(duracion)) throw badRequest('DURACION_NO_VALIDA', `Duración permitida: ${cfg.duraciones.join(' o ')} minutos.`);
+  if ((Date.parse(hasta) - Date.parse(desde)) / 86_400_000 >= 62) throw badRequest('RANGO_DEMASIADO_LARGO', 'Consulta como máximo dos meses.');
 
-  const ocup = await ocupaciones(db, horaLocalAUtc(desde, '00:00'), horaLocalAUtc(hasta, '23:59'));
+  const ini = horaLocalAUtc(desde, '00:00');
+  const finRango = horaLocalAUtc(hasta, '23:59');
+  const ents = await entrevistadorasParaCitar(entrevistadorIds);
+  const cal = await ocupadoEntrevistadoras(ents, ini, finRango);
+  const ocup = (await ocupaciones(db, ini, finRango)).filter((o) => !opciones.excluirPropuestaId || o.propuestaId !== opciones.excluirPropuestaId);
   const { antelacion, manana } = primerInicioPermitido(cfg);
   const dias = [];
-  let n = 0;
   for (const { fecha: f, diaSemana } of diasEntre(desde, hasta)) {
-    if (++n > 62) throw badRequest('RANGO_DEMASIADO_LARGO', 'Consulta como máximo dos meses.');
     if (!cfg.diasSemana.includes(diaSemana)) continue;
     const noLectivo = cfg.diasNoLectivos.includes(f);
     const huecos = [];
@@ -83,6 +106,18 @@ export async function disponibilidad(desde: string, hasta: string, duracionPedid
       const inicio = horaLocalAUtc(f, hh);
       const fin = sumarMin(inicio, duracion);
       const choca = ocup.find((o) => o.inicio < fin && o.fin > inicio);
+      // Con entrevistadoras: dentro de su disponibilidad en Google y sin nada ocupado (todas).
+      const noPueden = quienesNoPueden(cal.entrevistadoras, inicio, fin);
+      const ocupadoPor = [...noPueden.ocupada, ...noPueden.fuera, ...noPueden.sin_calendario, ...noPueden.sin_datos];
+      const porCalendario = noPueden.ocupada.length
+        ? `Ocupado en el calendario de ${unirNombres(noPueden.ocupada)}`
+        : noPueden.fuera.length
+          ? `Fuera de la disponibilidad de ${unirNombres(noPueden.fuera)}`
+          : noPueden.sin_calendario.length
+            ? `Sin calendario de Google: ${unirNombres(noPueden.sin_calendario)}`
+            : noPueden.sin_datos.length
+              ? `No se pudo mirar el calendario de ${unirNombres(noPueden.sin_datos)}`
+              : null;
       const motivo = noLectivo
         ? 'No lectivo'
         : inicio < antelacion
@@ -93,12 +128,57 @@ export async function disponibilidad(desde: string, hasta: string, duracionPedid
               ? choca.estado === 'BLOQUEADA'
                 ? 'Bloqueado'
                 : 'Ocupado'
-              : null;
-      huecos.push({ inicio, fin, hora: hh, franja: franja(inicio, fin), disponible: !motivo, motivo });
+              : porCalendario;
+      huecos.push({ inicio, fin, hora: hh, franja: franja(inicio, fin), disponible: !motivo, motivo, ocupadoPor });
     }
     dias.push({ fecha: f, dia: diaLargo(horaLocalAUtc(f, '12:00')), libres: huecos.filter((h) => h.disponible).length, huecos });
   }
-  return { duracion, config: cfg, lugar: CENTRO.entrevista.lugar, dias };
+  return {
+    duracion,
+    config: cfg,
+    lugar: CENTRO.entrevista.lugar,
+    dias,
+    /** Google Calendar: si se miró, el aviso si algo falló y el estado de cada entrevistadora. */
+    calendario: {
+      consultado: cal.consultado,
+      aviso: cal.aviso,
+      // Sin las horas: cuántas franjas de disponibilidad tiene cada una en el rango.
+      entrevistadoras: cal.entrevistadoras.map(({ ocupado: _ocupado, disponible, ...e }) => ({ ...e, franjasDisponibles: disponible.length })),
+    },
+  };
+}
+
+/**
+ * Plazo en que la familia puede elegir (B1, 25/11/2026): desde la primera hora permitida (nunca
+ * hoy, con la antelación) hasta `diasParaElegir` días después de hoy, a las 23:59 del centro.
+ */
+export function ventanaParaElegir(cfg: AgendaConfig, ahora = new Date()) {
+  const { desde: primera } = primerInicioPermitido(cfg, ahora);
+  const desde = fechaLocal(primera);
+  const hasta = fechaLocal(new Date(horaLocalAUtc(fechaLocal(ahora), '12:00').getTime() + cfg.diasParaElegir * 86_400_000));
+  return { desde, hasta, expiraEn: horaLocalAUtc(hasta, '23:59') };
+}
+
+export const ventanaQuery = z.object({ duracion: z.coerce.number().int().optional(), entrevistadores: listaEntrevistadoras });
+
+/**
+ * Lo que verá la familia al citarla (panel «Citar»): cuántos huecos libres tiene cada día del
+ * plazo para las entrevistadoras elegidas.
+ */
+export async function ventana(entrevistadorIds: string[], duracionPedida?: number) {
+  const cfg = await agendaConfig();
+  const v = ventanaParaElegir(cfg);
+  const d = await disponibilidad(v.desde, v.hasta, duracionPedida, entrevistadorIds);
+  const dias = d.dias.map((x) => ({ fecha: x.fecha, dia: x.dia, libres: x.libres }));
+  return {
+    duracion: d.duracion,
+    duraciones: cfg.duraciones,
+    desde: v.desde,
+    hasta: v.hasta,
+    huecosLibres: dias.reduce((n, x) => n + x.libres, 0),
+    dias,
+    calendario: d.calendario,
+  };
 }
 
 /** Vista de agenda: qué ocupa cada franja (reserva de propuesta, entrevista o bloqueo). */

@@ -1,15 +1,15 @@
-import { and, asc, desc, eq, inArray, isNull, ne, notInArray } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNull, ne, notInArray } from 'drizzle-orm';
 import { z } from 'zod';
 import { CENTRO, env } from '../../config/env';
 import {
   documentos,
   entrevistas,
   franjasAgenda,
+  propuestaEntrevistadores,
   propuestasCita,
   solicitudes,
   tokensPublicos,
   type Entrevista,
-  type FranjaAgenda,
   type PropuestaCita,
 } from '../../db/schema';
 import { db, type Tx } from '../../lib/db';
@@ -18,9 +18,10 @@ import { hashToken } from '../../lib/crypto';
 import { diaLargo, fechaHoraFrase, fechaLocal, franja, hora, horaLocalAUtc, sumarDias, sumarMin } from '../../lib/fechas';
 import { enviarEvento } from '../../correo/enviar';
 import { generarIcs } from '../../correo/ics';
-import { boton, lista } from '../../correo/plantillas';
+import { boton } from '../../correo/plantillas';
 import { agendaConfig } from '../ajustes/ajustes.service';
-import { dentroDeJornada, esSolape, ocupaciones, primerInicioPermitido } from '../agenda/agenda.service';
+import { entrevistadorasDePropuestas, entrevistadorasParaCitar, unirNombres } from '../calendario/calendario.service';
+import { disponibilidad, esSolape, ventanaParaElegir } from '../agenda/agenda.service';
 import {
   calcularRevision,
   cambiarEstado,
@@ -35,18 +36,21 @@ import {
 import { ESTADOS_ENTREVISTA_PREVIA, ESTADOS_PUEDE_CITAR, ETIQUETA_ESTADO, ETIQUETA_FAMILIA_VIA } from '../solicitudes/dominio';
 
 /**
- * Reglas de la citación (validadas con el cliente):
- *  - Secretaría propone de 1 a 3 fechas dentro de la jornada (L–V 8:00–18:00 por defecto).
- *  - Esas fechas quedan RESERVADAS para la familia hasta que elija una: nadie más puede ocuparlas.
- *  - Al elegir, la elegida se confirma y las otras vuelven a estar libres.
+ * Reglas de la citación (25/11/2026, B1: la familia elige; sustituye a las tres franjas):
+ *  - Secretaría elige quién entrevista (las entrevistadoras, o el equipo directivo) y la duración,
+ *    y envía el enlace. No marca fechas.
+ *  - Desde su enlace, la familia ve los huecos libres de los próximos días (`diasParaElegir`):
+ *    dentro de la jornada, con la sala libre y con TODAS las entrevistadoras libres en su Google
+ *    Calendar. Nada queda reservado hasta que elige.
+ *  - Al elegir se vuelve a comprobar todo (otra familia puede acabar de coger la hora) y la cita
+ *    queda confirmada. La restricción de la agenda (una sola sala) es la garantía final.
  *  - La familia solo puede cambiar la fecha durante las 24 h siguientes a aceptarla.
- *  - La entrevista es siempre presencial, con el equipo directivo, en la sala de Dirección.
+ *  - La entrevista es siempre presencial, en la sala de Dirección.
  */
 export const HORAS_PARA_CAMBIAR = 24;
 
 // ── Utilidades ──────────────────────────────────────────────────────────────
 
-const textoFranja = (f: Pick<FranjaAgenda, 'inicio' | 'fin'>) => `${diaLargo(f.inicio)} · ${franja(f.inicio, f.fin)}`;
 const limiteCambio = (p: Pick<PropuestaCita, 'confirmadaEn'>) => (p.confirmadaEn ? new Date(p.confirmadaEn.getTime() + HORAS_PARA_CAMBIAR * 3_600_000) : null);
 
 export function icsEntrevista(e: Entrevista, alumna: string, cancelar = false) {
@@ -66,9 +70,6 @@ const adjuntoIcs = (e: Entrevista, alumna: string, cancelar = false) => ({
   content: icsEntrevista(e, alumna, cancelar),
   contentType: `text/calendar; charset=utf-8; method=${cancelar ? 'CANCEL' : 'PUBLISH'}`,
 });
-
-const franjasDe = (tx: Tx, propuestaId: string) =>
-  tx.select().from(franjasAgenda).where(eq(franjasAgenda.propuestaId, propuestaId)).orderBy(asc(franjasAgenda.inicio));
 
 async function entrevistaActivaDe(tx: Tx, propuestaId: string) {
   const [e] = await tx
@@ -132,34 +133,36 @@ async function anularPropuestasVigentes(tx: Tx, solicitudId: string) {
   return { anteriores, canceladaParaAvisar };
 }
 
+/** «el equipo directivo» o «Verónica Llamas y Marta Salamanca», para los correos. */
+export async function conQuien(_tx: Tx, propuestaId: string) {
+  const quienes = (await entrevistadorasDePropuestas([propuestaId])).get(propuestaId) ?? [];
+  return quienes.length ? unirNombres(quienes.map((x) => x.nombre)) : `el ${CENTRO.entrevista.con.toLowerCase()}`;
+}
+
 export const AVISO_NOTAS_HTML =
   '<p><strong>Recuerden subir el boletín de notas del último curso</strong> desde su enlace antes de la entrevista.</p>';
 
-// ── Secretaría: proponer de 1 a 3 fechas ────────────────────────────────────
+// ── Secretaría: enviar el enlace para elegir fecha ─────────────────────────
+
+/** «hasta el lunes 14 de diciembre»: hasta cuándo puede elegir la familia. */
+const plazoTexto = (expiraEn: Date) => diaLargo(expiraEn).toLowerCase();
 
 export async function proponer(
   solicitudId: string,
-  o: { inicios: string[]; duracion?: number; mensaje?: string | null },
+  o: { duracion?: number; mensaje?: string | null; entrevistadores?: string[] },
   usuarioId: string,
 ) {
   const cfg = await agendaConfig();
   const duracion = o.duracion ?? cfg.duracionPorDefecto;
   if (!cfg.duraciones.includes(duracion)) throw badRequest('DURACION_NO_VALIDA', `La entrevista dura ${cfg.duraciones.join(' o ')} minutos.`);
 
-  const inicios = [...new Set(o.inicios.map((x) => new Date(x).getTime()))].sort((a, b) => a - b).map((t) => new Date(t));
-  if (inicios.length < 1 || inicios.length > 3) throw badRequest('FECHAS_INVALIDAS', 'Propón entre 1 y 3 fechas distintas.');
-  const franjasNuevas = inicios.map((inicio) => ({ inicio, fin: sumarMin(inicio, duracion) }));
-
-  const { antelacion, manana } = primerInicioPermitido(cfg);
-  for (const f of franjasNuevas) {
-    if (f.inicio < antelacion) throw badRequest('FECHA_DEMASIADO_PRONTO', `${textoFranja(f)}: propón fechas con al menos ${cfg.antelacionMinHoras} h de antelación.`);
-    if (manana && f.inicio < manana) throw badRequest('FECHA_MISMO_DIA', `${textoFranja(f)}: la entrevista no puede ser el mismo día; propón fechas a partir de mañana.`);
-    const fuera = dentroDeJornada(f.inicio, f.fin, cfg);
-    if (fuera) throw badRequest('FUERA_DE_HORARIO', `${textoFranja(f)}: ${fuera}`);
-  }
-  for (let i = 1; i < franjasNuevas.length; i++) {
-    if (franjasNuevas[i]!.inicio < franjasNuevas[i - 1]!.fin) throw badRequest('FECHAS_SOLAPADAS', 'Las fechas propuestas se solapan entre sí.');
-  }
+  // Fuera de la transacción (llama a Google): lo que verá la familia, para avisar a secretaría si
+  // no le queda ningún hueco o no se pudo mirar algún calendario.
+  const ents = await entrevistadorasParaCitar(o.entrevistadores ?? []);
+  const v = ventanaParaElegir(cfg);
+  const previa = await disponibilidad(v.desde, v.hasta, duracion, ents.map((e) => e.id));
+  const huecosLibres = previa.dias.reduce((n, d) => n + d.libres, 0);
+  const con = ents.length ? unirNombres(ents.map((e) => e.nombre)) : CENTRO.entrevista.con;
 
   return db.transaction(async (tx) => {
     const { s, via } = await obtenerSolicitud(tx, solicitudId, true);
@@ -169,39 +172,27 @@ export async function proponer(
     const revision = await calcularRevision(tx, s, via);
     if (!revision.puedeCitar) throw conflict('SOLICITUD_INCOMPLETA', 'Pide a la familia que la complete antes de citar a entrevista.', { faltan: revision.faltan });
 
-    // "Cambiar la propuesta" / "Proponer nuevas fechas": se anula la anterior y se liberan sus fechas.
+    // "Volver a citar": se anula la anterior (y su cita, si la tenía).
     const { anteriores, canceladaParaAvisar } = await anularPropuestasVigentes(tx, solicitudId);
 
-    // Comprobación con mensaje claro; la restricción de la BD es la garantía final.
-    const ocupadas = await ocupaciones(tx, franjasNuevas[0]!.inicio, franjasNuevas[franjasNuevas.length - 1]!.fin);
-    const chocan = franjasNuevas.filter((f) => ocupadas.some((x) => x.inicio < f.fin && x.fin > f.inicio));
-    if (chocan.length) {
-      throw conflict('FRANJA_OCUPADA', `Ya no está libre: ${chocan.map(textoFranja).join(', ')}. Actualiza la agenda y elige otra.`, {
-        inicios: chocan.map((f) => f.inicio.toISOString()),
-      });
-    }
-
-    const ultimo = franjasNuevas[franjasNuevas.length - 1]!;
     const [p] = await tx
       .insert(propuestasCita)
-      .values({ solicitudId, enviadaPorId: usuarioId, mensaje: o.mensaje ?? null, duracionMin: duracion, expiraEn: ultimo.inicio })
+      .values({ solicitudId, enviadaPorId: usuarioId, mensaje: o.mensaje ?? null, duracionMin: duracion, expiraEn: v.expiraEn })
       .returning();
-    let reservadas: FranjaAgenda[];
-    try {
-      reservadas = await tx
-        .insert(franjasAgenda)
-        .values(franjasNuevas.map((f, i) => ({ ...f, estado: 'RESERVADA' as const, propuestaId: p!.id, orden: i + 1, creadoPorId: usuarioId })))
-        .returning();
-    } catch (e) {
-      if (esSolape(e)) throw conflict('FRANJA_OCUPADA', 'Alguna de las fechas se acaba de ocupar. Actualiza la agenda y elige otra.');
-      throw e;
-    }
+    if (ents.length) await tx.insert(propuestaEntrevistadores).values(ents.map((e) => ({ propuestaId: p!.id, entrevistadorId: e.id })));
 
-    const token = await crearToken(tx, { proposito: 'ELEGIR_CITA', solicitudId, propuestaId: p!.id, expiraEn: sumarDias(ultimo.fin, 1) });
+    const token = await crearToken(tx, { proposito: 'ELEGIR_CITA', solicitudId, propuestaId: p!.id, expiraEn: sumarDias(v.expiraEn, 1) });
     await tx.update(solicitudes).set({ revision, revisadaEn: new Date() }).where(eq(solicitudes.id, solicitudId));
 
     const actor: Actor = { tipo: 'usuario', usuarioId };
-    const detalle = { propuestaId: p!.id, duracion, fechas: franjasNuevas.map((f) => f.inicio.toISOString()), sustituye: anteriores.map((a) => a.id) };
+    const detalle = {
+      propuestaId: p!.id,
+      duracion,
+      elegirHasta: v.expiraEn.toISOString(),
+      huecosLibres,
+      sustituye: anteriores.map((a) => a.id),
+      ...(ents.length ? { entrevistadoras: ents.map((e) => e.nombre) } : {}),
+    };
     if (s.estado === 'CITACION_ENVIADA') await registrarEvento(tx, solicitudId, actor, 'CITACION_ENVIADA', { detalle });
     else await cambiarEstado(tx, s, 'CITACION_ENVIADA', actor, 'CITACION_ENVIADA', detalle);
 
@@ -209,7 +200,7 @@ export async function proponer(
     if (canceladaParaAvisar) {
       await enviarEvento(tx, 'CITA_CANCELADA', {
         para: s.email,
-        vars: { ...base, fecha_entrevista: diaLargo(canceladaParaAvisar.inicio), hora: hora(canceladaParaAvisar.inicio), motivo: 'Te enviamos nuevas fechas en otro correo.' },
+        vars: { ...base, fecha_entrevista: diaLargo(canceladaParaAvisar.inicio), hora: hora(canceladaParaAvisar.inicio), motivo: 'Te enviamos un nuevo enlace para elegir fecha en otro correo.' },
         adjuntos: [adjuntoIcs(canceladaParaAvisar, base.alumna, true)],
         solicitudId,
       });
@@ -219,13 +210,15 @@ export async function proponer(
       para: s.email,
       vars: {
         ...base,
-        fechas_propuestas: lista(franjasNuevas.map(textoFranja)),
+        plazo: plazoTexto(v.expiraEn),
+        // Plantillas editadas antes del 25/11/2026: donde iba la lista de fechas, el plazo.
+        fechas_propuestas: `<p>Pueden elegir el día y la hora hasta el <strong>${plazoTexto(v.expiraEn)}</strong>.</p>`,
         duracion,
         sala: CENTRO.entrevista.lugar,
-        con: CENTRO.entrevista.con.toLowerCase(),
+        con: ents.length ? con : `el ${CENTRO.entrevista.con.toLowerCase()}`,
         mensaje: o.mensaje ?? '',
         enlace,
-        boton: boton(enlace, 'Elegir la fecha'),
+        boton: boton(enlace, 'Elegir día y hora'),
       },
       solicitudId,
     });
@@ -233,8 +226,11 @@ export async function proponer(
     return {
       propuestaId: p!.id,
       duracion,
-      reservadasHasta: p!.expiraEn,
-      franjas: reservadas.map((f) => ({ id: f.id, inicio: f.inicio, fin: f.fin, dia: diaLargo(f.inicio), franja: franja(f.inicio, f.fin), estado: f.estado })),
+      elegirHasta: p!.expiraEn,
+      huecosLibres,
+      entrevistadoras: ents.map((e) => ({ id: e.id, nombre: e.nombre })),
+      /** Si no se pudo mirar algún calendario de Google: para que secretaría lo compruebe. */
+      avisoCalendario: previa.calendario.aviso,
     };
   });
 }
@@ -278,7 +274,6 @@ function estadoPagina(propuesta: string, entrevista: string | undefined) {
 export async function verCita(token: string) {
   const { t, p, s, via } = await contextoToken(db, token);
   await db.update(tokensPublicos).set({ ultimoUsoEn: new Date() }).where(eq(tokensPublicos.id, t.id));
-  const fs = await franjasDe(db, p.id);
   const entrevista = await entrevistaActivaDe(db, p.id);
   const [notas] = await db
     .select()
@@ -287,10 +282,8 @@ export async function verCita(token: string) {
     .orderBy(desc(documentos.createdAt))
     .limit(1);
   const ahora = new Date();
-  // Las fechas que ya se liberaron solo se pueden volver a elegir si siguen libres.
-  const ocupadas = fs.length ? await ocupaciones(db, fs[0]!.inicio, fs[fs.length - 1]!.fin) : [];
-  const libre = (f: FranjaAgenda) => !ocupadas.some((x) => x.id !== f.id && x.inicio < f.fin && x.fin > f.inicio);
   const hasta = limiteCambio(p);
+  const quienes = (await entrevistadorasDePropuestas([p.id])).get(p.id) ?? [];
 
   return {
     ref: s.codigo,
@@ -299,26 +292,15 @@ export async function verCita(token: string) {
     curso: `${ETIQUETA_FAMILIA_VIA[via.familia]} ${via.curso}º`,
     info: [
       { k: 'Tipo', v: CENTRO.entrevista.tipo },
-      { k: 'Con', v: CENTRO.entrevista.con },
+      { k: 'Con', v: quienes.length ? unirNombres(quienes.map((x) => x.nombre)) : CENTRO.entrevista.con },
       { k: 'Lugar', v: `${CENTRO.entrevista.lugar} · ${CENTRO.direccion.split(' · ')[0]}` },
     ],
     /** propuesta | elegida | realizada | no_presentada | alternativa | caducada | cancelada */
     estado: estadoPagina(p.estado, entrevista?.estado),
     duracion: p.duracionMin,
     mensaje: p.mensaje,
-    slots: fs.map((f) => {
-      const elegido = entrevista?.franjaId === f.id;
-      return {
-        id: f.id,
-        day: diaLargo(f.inicio),
-        time: franja(f.inicio, f.fin),
-        inicio: f.inicio,
-        fin: f.fin,
-        elegido,
-        disponible:
-          p.estado !== 'CANCELADA' && (elegido || (f.inicio > ahora && (f.estado === 'RESERVADA' || (f.estado === 'LIBERADA' && libre(f))))),
-      };
-    }),
+    /** Hasta cuándo puede elegir (los huecos, en GET /citas/:token/huecos). */
+    elegirHasta: p.expiraEn,
     elegida: entrevista ? { inicio: entrevista.inicio, fin: entrevista.fin, day: diaLargo(entrevista.inicio), time: franja(entrevista.inicio, entrevista.fin) } : null,
     alternativa: p.estado === 'OTRA_FRANJA' ? { franja: p.franjaSolicitada, prefiereLlamada: p.prefiereLlamada } : null,
     /** La familia solo puede cambiar durante las 24 h siguientes a aceptar. */
@@ -331,43 +313,95 @@ export async function verCita(token: string) {
   };
 }
 
+// Huecos de la familia: se calculan al momento (Google incluido). Una caché corta evita llamar a
+// Google en cada vuelta a la página.
+const cacheHuecos = new Map<string, { hasta: number; valor: Awaited<ReturnType<typeof calcularHuecos>> }>();
+const SEGUNDOS_CACHE_HUECOS = 20;
+
+async function calcularHuecos(p: PropuestaCita) {
+  const cfg = await agendaConfig();
+  const desde = ventanaParaElegir(cfg).desde;
+  const hasta = fechaLocal(p.expiraEn);
+  const ids = ((await entrevistadorasDePropuestas([p.id])).get(p.id) ?? []).map((x) => x.id);
+  const d = desde <= hasta ? await disponibilidad(desde, hasta, p.duracionMin, ids, { excluirPropuestaId: p.id }) : null;
+  return {
+    duracion: p.duracionMin,
+    elegirHasta: p.expiraEn,
+    // Solo horas libres: la familia no ve nada de las agendas.
+    dias: (d?.dias ?? [])
+      .map((x) => ({ fecha: x.fecha, dia: x.dia, huecos: x.huecos.filter((h) => h.disponible).map((h) => ({ inicio: h.inicio, fin: h.fin, hora: h.hora })) }))
+      .filter((x) => x.huecos.length),
+  };
+}
+
+/** Los huecos libres para que la familia elija (también para cambiar dentro de las 24 h). */
+export async function huecosFamilia(token: string) {
+  const { p } = await contextoToken(db, token);
+  if (p.estado === 'CANCELADA') throw citaCanceladaPorFamilia();
+  if (p.estado === 'CADUCADA') throw gone('PROPUESTA_CADUCADA', `El plazo para elegir ha terminado. Llama a secretaría (${CENTRO.telefono}).`);
+  // Si en esos segundos otra familia coge una hora, elegirla responde «ya no está libre».
+  const guardado = env.NODE_ENV === 'test' ? undefined : cacheHuecos.get(p.id);
+  if (guardado && guardado.hasta > Date.now()) return guardado.valor;
+  const valor = await calcularHuecos(p);
+  cacheHuecos.set(p.id, { hasta: Date.now() + SEGUNDOS_CACHE_HUECOS * 1000, valor });
+  return valor;
+}
+
+const huecoNoDisponible = () => conflict('HUECO_NO_DISPONIBLE', 'Esa hora ya no está libre. Elige otra.');
+
 /**
- * La familia elige (o, dentro de las 24 h, cambia) la fecha. La cita aparece sola en el calendario.
- * Devuelve la cita completa (como GET /citas/:token) más `cambio`.
+ * La familia elige (o, dentro de las 24 h, cambia) el día y la hora. La cita queda confirmada y
+ * aparece en el calendario. Devuelve la cita completa (como GET /citas/:token) más `cambio`.
  */
-export async function elegir(token: string, franjaId: string) {
-  const { cambio } = await elegirEnTx(token, franjaId);
+export async function elegir(token: string, inicioIso: string) {
+  // Antes de la transacción (llama a Google): ¿sigue libre esa hora para la sala y para todas?
+  const { p } = await contextoToken(db, token);
+  if (p.estado === 'CANCELADA') throw citaCanceladaPorFamilia();
+  if (p.estado === 'CADUCADA') throw gone('PROPUESTA_CADUCADA', `El plazo para elegir ha terminado. Llama a secretaría (${CENTRO.telefono}).`);
+  const inicio = new Date(inicioIso);
+  if (Number.isNaN(inicio.getTime())) throw badRequest('FECHA_INVALIDA', 'Fecha y hora no válidas.');
+  if (inicio <= new Date()) throw conflict('FECHA_PASADA', 'Esa hora ya ha pasado. Elige otra.');
+  if (inicio > p.expiraEn) throw badRequest('FUERA_DE_PLAZO', 'Esa fecha queda fuera del plazo para elegir.');
+  const ids = ((await entrevistadorasDePropuestas([p.id])).get(p.id) ?? []).map((x) => x.id);
+  const dia = fechaLocal(inicio);
+  const d = await disponibilidad(dia, dia, p.duracionMin, ids, { excluirPropuestaId: p.id });
+  const hueco = d.dias[0]?.huecos.find((h) => h.inicio.getTime() === inicio.getTime());
+  if (!hueco?.disponible) {
+    cacheHuecos.delete(p.id);
+    throw huecoNoDisponible();
+  }
+  const { cambio } = await elegirEnTx(token, hueco.inicio, hueco.fin, d.calendario.aviso);
+  cacheHuecos.delete(p.id);
   return { ...(await verCita(token)), cambio };
 }
 
-async function elegirEnTx(token: string, franjaId: string) {
+async function elegirEnTx(token: string, inicio: Date, fin: Date, avisoCalendario: string | null) {
   return db.transaction(async (tx) => {
     const { t, p, s, via } = await contextoToken(tx, token, true);
     if (p.estado === 'CANCELADA') throw citaCanceladaPorFamilia();
-    if (p.estado === 'CADUCADA') throw gone('PROPUESTA_CADUCADA', 'Las fechas propuestas ya han pasado. Indícanos otra franja.');
-    const [elegida] = await tx.select().from(franjasAgenda).where(and(eq(franjasAgenda.id, franjaId), eq(franjasAgenda.propuestaId, p.id)));
-    if (!elegida) throw badRequest('FECHA_NO_PROPUESTA', 'Esa fecha no está entre las propuestas.');
+    if (p.estado === 'CADUCADA') throw gone('PROPUESTA_CADUCADA', `El plazo para elegir ha terminado. Llama a secretaría (${CENTRO.telefono}).`);
 
     const actual = await entrevistaActivaDe(tx, p.id);
-    if (actual?.franjaId === franjaId) return { cambio: false };
+    if (actual && actual.inicio.getTime() === inicio.getTime()) return { cambio: false };
     const ahora = new Date();
     const hasta = limiteCambio(p);
     if (hasta && ahora > hasta) throw cambioFueraDePlazo();
-    if (elegida.inicio <= ahora) throw conflict('FECHA_PASADA', 'Esa fecha ya ha pasado. Elige otra.');
+    if (actual && actual.inicio <= ahora) throw cambioFueraDePlazo();
 
-    // Las demás fechas de la propuesta vuelven a la agenda; la elegida se confirma.
-    await liberarFranjas(tx, p.id, franjaId);
+    // Su fecha anterior vuelve a la agenda; la nueva se apunta ya confirmada.
+    await liberarFranjas(tx, p.id);
+    let franjaId: string;
     try {
-      const [ok] = await tx
-        .update(franjasAgenda)
-        .set({ estado: 'CONFIRMADA' })
-        .where(and(eq(franjasAgenda.id, franjaId), inArray(franjasAgenda.estado, ['RESERVADA', 'LIBERADA'])))
+      const [f] = await tx
+        .insert(franjasAgenda)
+        .values({ inicio, fin, estado: 'CONFIRMADA', propuestaId: p.id, orden: 1 })
         .returning({ id: franjasAgenda.id });
-      if (!ok) throw conflict('HUECO_NO_DISPONIBLE', 'Esa fecha ya no está disponible.');
+      franjaId = f!.id;
     } catch (e) {
-      if (esSolape(e)) throw conflict('HUECO_NO_DISPONIBLE', 'Esa fecha ya no está disponible. Elige otra o indícanos qué franja te vendría bien.');
+      if (esSolape(e)) throw huecoNoDisponible();
       throw e;
     }
+    const elegida = { inicio, fin };
 
     let entrevista: Entrevista;
     const cambio = !!actual;
@@ -393,7 +427,7 @@ async function elegirEnTx(token: string, franjaId: string) {
     // El enlace sigue valiendo para subir las notas hasta el día de la entrevista.
     await tx.update(tokensPublicos).set({ expiraEn: sumarDias(elegida.fin, 1), ultimoUsoEn: ahora }).where(eq(tokensPublicos.id, t.id));
 
-    const detalle = { entrevistaId: entrevista.id, inicio: elegida.inicio.toISOString(), cambio };
+    const detalle = { entrevistaId: entrevista.id, inicio: elegida.inicio.toISOString(), cambio, ...(avisoCalendario ? { avisoCalendario } : {}) };
     if (s.estado === 'ENTREVISTA_PROGRAMADA') await registrarEvento(tx, s.id, { tipo: 'familia' }, 'CITA_CAMBIADA', { detalle });
     else await cambiarEstado(tx, s, 'ENTREVISTA_PROGRAMADA', { tipo: 'familia' }, 'CITA_CONFIRMADA', detalle);
 
@@ -408,7 +442,7 @@ async function elegirEnTx(token: string, franjaId: string) {
         hora: hora(elegida.inicio),
         hora_fin: hora(elegida.fin),
         sala: CENTRO.entrevista.lugar,
-        con: CENTRO.entrevista.con.toLowerCase(),
+        con: await conQuien(tx, p.id),
         cambio_hasta: fechaHoraFrase(limite),
         aviso_notas: (await hayNotas(tx, s.id)) ? '' : AVISO_NOTAS_HTML,
         enlace,

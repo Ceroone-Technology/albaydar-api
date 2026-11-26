@@ -155,6 +155,27 @@
       "when": 1795151259237,
       "tag": "0021_notificaciones",
       "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "7",
+      "when": 1795578136900,
+      "tag": "0022_calendario_entrevistadoras",
+      "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "7",
+      "when": 1795578911994,
+      "tag": "0023_propuesta_entrevistadoras",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1795579579015,
+      "tag": "0024_eventos_calendario",
+      "breakpoints": true
     }
   ]
 }

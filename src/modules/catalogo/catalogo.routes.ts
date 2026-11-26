@@ -8,6 +8,7 @@ import { requirePermiso } from '../../middleware/auth';
 import { v, validate } from '../../middleware/validate';
 import { asegurarPlazasCiclo, claveCiclo, ocupadasPorCiclo, plazasDeCiclos, plazasOcupadas, sumarPlazasVia } from '../solicitudes/comun';
 import { ETAPA, ETIQUETA_FAMILIA_VIA } from '../solicitudes/dominio';
+import { despertarCalendario } from '../calendario/sincronizacion';
 
 /** Ciclos del catálogo (A6), en su orden. Con `soloActivos`, los que se ofrecen hoy. */
 export async function listarCiclos(soloActivos = false) {
@@ -219,7 +220,19 @@ const entrevistadorBody = z.object({
 });
 const entrevistadorEditarBody = entrevistadorBody
   .partial()
-  .extend({ activo: z.boolean().optional(), orden: z.number().int().min(0).optional() })
+  .extend({
+    activo: z.boolean().optional(),
+    orden: z.number().int().min(0).optional(),
+    /** Google Calendar (B1): su correo de Google o el ID «…@group.calendar.google.com»; null lo quita. */
+    calendarioId: z
+      .string()
+      .trim()
+      .max(300)
+      .regex(/^[^\s@]+@[^\s@]+\.[^\s@]+$/, 'El calendario es un correo de Google o un ID como «…@group.calendar.google.com».')
+      .nullable()
+      .optional()
+      .or(z.literal('').transform(() => null)),
+  })
   .refine((o) => Object.values(o).some((x) => x !== undefined), 'Nada que actualizar.');
 const entrevistadorParams = z.object({ id: z.string().uuid() });
 
@@ -238,15 +251,33 @@ catalogoRouter.post('/entrevistadores', requirePermiso('configuracion.editar'), 
   res.status(201).json(x);
 });
 
-/** Nombre, correo, orden o desactivar (no se borra: puede ser responsable de solicitudes antiguas). */
+/** Nombre, correo, calendario, orden o desactivar (no se borra: puede ser responsable de solicitudes antiguas). */
 catalogoRouter.patch(
   '/entrevistadores/:id',
   requirePermiso('configuracion.editar'),
   validate({ params: entrevistadorParams, body: entrevistadorEditarBody }),
   async (req, res) => {
     const { id } = v<typeof entrevistadorParams>(req, 'params');
-    const [x] = await db.update(entrevistadores).set(v<typeof entrevistadorEditarBody>(req, 'body')).where(eq(entrevistadores.id, id)).returning();
+    const cambios = v<typeof entrevistadorEditarBody>(req, 'body');
+    const [antes] = await db.select({ calendarioId: entrevistadores.calendarioId }).from(entrevistadores).where(eq(entrevistadores.id, id));
+    // Otro calendario: la comprobación anterior ya no vale.
+    const otroCalendario = cambios.calendarioId !== undefined && antes && cambios.calendarioId !== antes.calendarioId;
+    const [x] = await db
+      .update(entrevistadores)
+      .set({ ...cambios, ...(otroCalendario ? { calendarioAcceso: null, calendarioComprobadoEn: null, calendarioError: null } : {}) })
+      .where(eq(entrevistadores.id, id))
+      .returning();
     if (!x) throw notFound('Entrevistadora no encontrada.', 'ENTREVISTADOR_NO_ENCONTRADO');
+    // Google Calendar (B1): sus citas vigentes pasan al calendario nuevo (o salen, si se quita).
+    if (otroCalendario) {
+      await db.execute(sql`
+        insert into calendario_pendientes (propuesta_id)
+        select distinct pe.propuesta_id from propuesta_entrevistadores pe
+        join franjas_agenda f on f.propuesta_id = pe.propuesta_id and f.estado in ('RESERVADA', 'CONFIRMADA')
+        where pe.entrevistador_id = ${id}
+        on conflict (propuesta_id) do update set pedida_en = now(), intentos = 0, proximo_intento = now(), ultimo_error = null`);
+      despertarCalendario();
+    }
     res.json(x);
   },
 );

@@ -85,6 +85,12 @@ services:
       SEED_DEMO: ${SEED_DEMO:-true}
       SEED_ADMIN_EMAIL: ${SEED_ADMIN_EMAIL:-admin@albaydar.org}
       SEED_ADMIN_PASSWORD: ${SEED_ADMIN_PASSWORD:-CambiaEsto-2026!}
+      # Google Calendar (B1): la clave de la cuenta de servicio llega como secreto de Docker.
+      # Sin GOOGLE_CALENDAR_CREDENCIALES_HOST, un JSON vacío: la plataforma no mira calendarios.
+      GOOGLE_CALENDAR_CREDENCIALES_FICHERO: /run/secrets/google_calendario
+      GOOGLE_CALENDAR_DELEGACION: ${GOOGLE_CALENDAR_DELEGACION:-false}
+    secrets:
+      - google_calendario
     volumes:
       # Los boletines de notas se guardan en una carpeta de TU equipo (no dentro de Docker),
       # para verlos y respaldarlos fácilmente. En el servidor se cambiará por la nube.
@@ -92,3 +98,9 @@ services:
 
 volumes:
   pgdata:
+
+secrets:
+  google_calendario:
+    # Ruta en TU equipo a la clave JSON (fuera del repositorio), p. ej. en el .env:
+    # GOOGLE_CALENDAR_CREDENCIALES_HOST=/Users/<tú>/.config/albaydar/google-calendario-dev.json
+    file: ${GOOGLE_CALENDAR_CREDENCIALES_HOST:-./docker/google-calendario.vacio.json}

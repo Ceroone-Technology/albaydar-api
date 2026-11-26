@@ -2,7 +2,7 @@
  * Recorre por HTTP el flujo de admisión contra PostgreSQL real, con un SMTP falso.
  *
  *  roles y permisos → solicitud web → alta telefónica incompleta → pedir que complete →
- *  agenda por jornada → citar (fechas RESERVADAS) → la familia elige (las otras se liberan) →
+ *  agenda por jornada → citar (enlace para elegir) → la familia elige día y hora →
  *  cambio dentro de 24 h / bloqueado después → notas → recordatorios con plantillas HTML →
  *  ninguna me encaja → nuevas fechas → plantillas editables (CRUD, borrador, prueba, histórico)
  */
@@ -14,10 +14,11 @@ import { and, eq, sql } from 'drizzle-orm';
 import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { crearApp } from '../src/app';
 import { db, pool } from '../src/lib/db';
-import { ciclos, correosSalientes, entrevistas, franjasAgenda, plantillasCorreo, propuestasCita, reservas, solicitudes, usuarios, vias } from '../src/db/schema';
+import { ajustes, ciclos, correosSalientes, entrevistas, franjasAgenda, plantillasCorreo, propuestasCita, reservas, solicitudes, usuarios, vias } from '../src/db/schema';
 import { EVENTOS } from '../src/correo/eventos';
 import { recordatoriosPago, vencerReservas } from '../src/modules/reservas/reservas.service';
 import { sembrarBase } from '../src/db/datos-base';
+import { AGENDA_POR_DEFECTO } from '../src/modules/ajustes/ajustes.service';
 import { encolarCorreo, procesarOutbox, setTransporter } from '../src/correo/outbox';
 import { recordatoriosEntrevista, recordatoriosPropuesta } from '../src/jobs/recordatorios';
 import { hashPassword } from '../src/modules/auth/auth.service';
@@ -56,11 +57,17 @@ const lunes = (() => {
 })();
 const dia = (n: number) => fechaLocal(sumarDias(horaLocalAUtc(lunes, '12:00'), n));
 const iso = (fecha: string, h: string) => horaLocalAUtc(fecha, h).toISOString();
+/** La familia elige día y hora desde su enlace (B1, 25/11/2026: ya no hay tres franjas). */
+const elegirHora = (token: string, inicio: string) => request(app).post(`/api/public/citas/${token}/elegir`).send({ inicio });
+const huecosDe = async (token: string) =>
+  (await request(app).get(`/api/public/citas/${token}/huecos`)).body as { duracion: number; elegirHasta: string; dias: { fecha: string; huecos: { inicio: string; hora: string }[] }[] };
 
 beforeAll(async () => {
   await db.execute(sql`drop schema if exists public cascade; drop schema if exists drizzle cascade; create schema public;`);
   await migrate(db, { migrationsFolder: './drizzle' });
   await sembrarBase(db);
+  // Las pruebas citan hasta casi 4 semanas por delante: plazo para elegir de 5 semanas.
+  await db.update(ajustes).set({ valor: { ...AGENDA_POR_DEFECTO, diasParaElegir: 35 } }).where(eq(ajustes.clave, 'agenda'));
   invalidarCachePermisos();
   const h = await hashPassword(PASS);
   await db.insert(usuarios).values([
@@ -233,7 +240,7 @@ describe('Admisión y citación', () => {
     codigoLucia = r.body.codigo;
     const rev = await request(app).post(`/api/solicitudes/${lucia}/revisar`).set(auth());
     expect(rev.body.faltan).toEqual(['Centro de procedencia']);
-    expect((await request(app).post(`/api/solicitudes/${lucia}/citar`).set(auth()).send({ inicios: [iso(dia(0), '11:00')] })).body.error.code).toBe('SOLICITUD_INCOMPLETA');
+    expect((await request(app).post(`/api/solicitudes/${lucia}/citar`).set(auth()).send({ duracion: 60 })).body.error.code).toBe('SOLICITUD_INCOMPLETA');
 
     await request(app).post(`/api/solicitudes/${lucia}/pedir-completar`).set(auth()).send({ mensaje: 'Indícanos el centro actual.' });
     await enviarCorreos();
@@ -256,49 +263,40 @@ describe('Admisión y citación', () => {
     expect((await request(app).get(`/api/agenda/disponibilidad?desde=${dia(0)}&hasta=${dia(0)}&duracion=20`).set(auth())).body.error.code).toBe('DURACION_NO_VALIDA');
   });
 
-  it('no deja citar fuera de la jornada', async () => {
-    const tarde = await request(app).post(`/api/solicitudes/${lucia}/citar`).set(auth()).send({ inicios: [iso(dia(0), '17:30')], duracion: 60 });
-    expect(tarde.body.error.code).toBe('FUERA_DE_HORARIO');
-    const sabado = await request(app).post(`/api/solicitudes/${lucia}/citar`).set(auth()).send({ inicios: [iso(dia(5), '10:00')] });
-    expect(sabado.body.error.code).toBe('FUERA_DE_HORARIO');
-    const cuatro = await request(app).post(`/api/solicitudes/${lucia}/citar`).set(auth()).send({ inicios: ['08:00', '09:00', '10:00', '11:00'].map((h) => iso(dia(0), h)) });
-    expect(cuatro.status).toBe(400);
+  it('citar: solo con una duración de la agenda', async () => {
+    const r = await request(app).post(`/api/solicitudes/${lucia}/citar`).set(auth()).send({ duracion: 20 });
+    expect(r.body.error.code).toBe('DURACION_NO_VALIDA');
   });
 
-  it('citar con 3 fechas: quedan RESERVADAS y nadie más puede usarlas', async () => {
-    const r = await request(app).post(`/api/solicitudes/${lucia}/citar`).set(auth()).send({ inicios: [iso(dia(0), '11:00'), iso(dia(1), '12:00'), iso(dia(2), '16:00')], duracion: 60 });
+  it('citar envía el enlace para elegir día y hora: no se reserva nada', async () => {
+    const r = await request(app).post(`/api/solicitudes/${lucia}/citar`).set(auth()).send({ duracion: 60 });
     expect(r.status).toBe(201);
-    expect(r.body.franjas.map((f: { estado: string; franja: string }) => [f.estado, f.franja])).toEqual([
-      ['RESERVADA', '11:00 – 12:00'],
-      ['RESERVADA', '12:00 – 13:00'],
-      ['RESERVADA', '16:00 – 17:00'],
-    ]);
-    // En la disponibilidad aparecen ocupadas…
+    expect(r.body).toMatchObject({ duracion: 60, entrevistadoras: [], avisoCalendario: null });
+    expect(r.body.huecosLibres).toBeGreaterThan(20);
+    expect(new Date(r.body.elegirHasta).getTime()).toBeGreaterThan(horaLocalAUtc(dia(4), '23:00').getTime());
+    // La agenda sigue libre hasta que la familia elija.
     const disp = await request(app).get(`/api/agenda/disponibilidad?desde=${dia(1)}&hasta=${dia(1)}&duracion=45`).set(auth());
-    expect(disp.body.dias[0].huecos.find((h: { hora: string }) => h.hora === '12:00')).toMatchObject({ disponible: false, motivo: 'Ocupado' });
-    expect(disp.body.dias[0].huecos.find((h: { hora: string }) => h.hora === '11:30')).toMatchObject({ disponible: false }); // 11:30–12:15 pisa 12:00
-    // …y otra solicitud no puede proponerlas.
-    const otra = await request(app).post(`/api/solicitudes/${paula}/citar`).set(auth()).send({ inicios: [iso(dia(1), '12:30')], duracion: 45 });
-    expect(otra.body.error.code).toBe('FRANJA_OCUPADA');
+    expect(disp.body.dias[0].huecos.every((h: { disponible: boolean }) => h.disponible)).toBe(true);
 
     await enviarCorreos();
     const m = ultimoPara('epena@example.com');
-    expect(m.subject).toBe(`Fechas para la entrevista de admisión de Lucía Márquez Peña · ${codigoLucia}`);
+    expect(m.subject).toBe(`Elijan la fecha de la entrevista de admisión de Lucía Márquez Peña · ${codigoLucia}`);
     expect(m.html).toContain('Estimada familia:');
-    expect(m.html).toContain('11:00 – 12:00');
+    expect(m.html).toContain('entre los huecos libres, hasta el');
+    expect(m.html).toContain('con el equipo directivo');
     tokenCita = tokenDe(m.text, '/cita');
   });
 
-  it('dos secretarias citan la misma hora a la vez: solo una lo consigue', async () => {
-    const carmen = await request(app).post('/api/solicitudes').set(auth()).send({
-      viaId: viaBach, alumnaNombre: 'Carmen', alumnaApellidos: 'Vega Salas', tutorNombre: 'Rocío Salas', email: 'rsalas@example.com',
-      telefono: '+34 600 111 222', centroProcedencia: 'IES Murillo', canal: 'PRESENCIAL', consentimientoPrivacidad: true,
-    });
-    const [a, b] = await Promise.all([
-      request(app).post(`/api/solicitudes/${paula}/citar`).set(auth('secretaria')).send({ inicios: [iso(dia(3), '10:00')] }),
-      request(app).post(`/api/solicitudes/${carmen.body.id}/citar`).set(auth('secretaria2')).send({ inicios: [iso(dia(3), '10:15')] }),
-    ]);
-    expect([a.status, b.status].sort()).toEqual([201, 409]);
+  it('la familia ve solo huecos libres: dentro de la jornada, nunca hoy y sin nada de las agendas', async () => {
+    const h = await huecosDe(tokenCita);
+    expect(h.duracion).toBe(60);
+    expect(h.dias.length).toBeGreaterThan(5);
+    expect(h.dias.map((d) => d.fecha)).not.toContain(fechaLocal(new Date()));
+    const lunesH = h.dias.find((d) => d.fecha === dia(0))!;
+    expect(lunesH.huecos[0]!.hora).toBe('08:00');
+    expect(lunesH.huecos[lunesH.huecos.length - 1]!.hora).toBe('17:00'); // 60 min: la última empieza a las 17:00
+    expect(h.dias.map((d) => d.fecha)).not.toContain(dia(5)); // sábado
+    expect(Object.keys(lunesH.huecos[0]!).sort()).toEqual(['fin', 'hora', 'inicio']);
   });
 
   it('la página de cita muestra el mockup (Presencial · Equipo directivo · Sala de Dirección)', async () => {
@@ -309,32 +307,56 @@ describe('Admisión y citación', () => {
       { k: 'Con', v: 'Equipo directivo' },
       { k: 'Lugar', v: 'Sala de reuniones de Dirección · Avda. de la Palmera, 36' },
     ]);
-    expect(r.body.slots.map((s: { time: string; disponible: boolean }) => [s.time, s.disponible])).toEqual([
-      ['11:00 – 12:00', true],
-      ['12:00 – 13:00', true],
-      ['16:00 – 17:00', true],
-    ]);
+    expect(r.body.elegirHasta).toBeTruthy();
+    expect(r.body.slots).toBeUndefined();
   });
 
-  it('la familia elige: su fecha se confirma, las otras dos se liberan y llega la plantilla con .ics', async () => {
-    const pagina = await request(app).get(`/api/public/citas/${tokenCita}`);
-    const martes = pagina.body.slots[1];
-    const r = await request(app).post(`/api/public/citas/${tokenCita}/elegir`).send({ huecoId: martes.id });
-    expect(r.status).toBe(200);
-    expect(r.body.cambio).toBe(false);
+  it('dos familias eligen la misma hora a la vez: solo una lo consigue', async () => {
+    const alta = (nombre: string, apellidos: string, email: string, tel: string) =>
+      request(app).post('/api/solicitudes').set(auth()).send({
+        viaId: viaBach, alumnaNombre: nombre, alumnaApellidos: apellidos, tutorNombre: `Familia ${apellidos}`, email,
+        telefono: tel, centroProcedencia: 'IES Murillo', canal: 'PRESENCIAL', consentimientoPrivacidad: true,
+      });
+    const carmen = await alta('Carmen', 'Vega Salas', 'rsalas@example.com', '+34 600 111 222');
+    const ines = await alta('Inés', 'Mora Gil', 'imora@example.com', '+34 600 111 333');
+    await request(app).post(`/api/solicitudes/${carmen.body.id}/citar`).set(auth('secretaria')).send({ duracion: 45 });
+    await request(app).post(`/api/solicitudes/${ines.body.id}/citar`).set(auth('secretaria2')).send({ duracion: 45 });
+    await enviarCorreos();
+    const [a, b] = await Promise.all([
+      elegirHora(tokenDe(ultimoPara('rsalas@example.com').text, '/cita'), iso(dia(3), '10:00')),
+      elegirHora(tokenDe(ultimoPara('imora@example.com').text, '/cita'), iso(dia(3), '10:00')),
+    ]);
+    expect([a.status, b.status].sort()).toEqual([200, 409]);
+    expect([a, b].find((x) => x.status === 409)!.body.error.code).toBe('HUECO_NO_DISPONIBLE');
+    // Ya no se le ofrece a nadie más.
+    expect((await huecosDe(tokenCita)).dias.find((d) => d.fecha === dia(3))!.huecos.map((x) => x.hora)).not.toContain('10:00');
+  });
 
-    const fs = await db.select().from(franjasAgenda).where(eq(franjasAgenda.propuestaId, (await db.select().from(propuestasCita).where(eq(propuestasCita.solicitudId, lucia)))[0]!.id));
-    expect(fs.map((f) => f.estado).sort()).toEqual(['CONFIRMADA', 'LIBERADA', 'LIBERADA']);
-    // El lunes a las 11:00 vuelve a estar libre para otras familias.
-    const disp = await request(app).get(`/api/agenda/disponibilidad?desde=${dia(0)}&hasta=${dia(0)}&duracion=60`).set(auth());
-    expect(disp.body.dias[0].huecos.find((h: { hora: string }) => h.hora === '11:00').disponible).toBe(true);
+  it('elegir: solo una hora libre del plazo, dentro de la jornada', async () => {
+    expect((await elegirHora(tokenCita, iso(dia(3), '10:00'))).body.error.code).toBe('HUECO_NO_DISPONIBLE'); // la cogió otra familia
+    expect((await elegirHora(tokenCita, iso(dia(0), '17:30'))).body.error.code).toBe('HUECO_NO_DISPONIBLE'); // acabaría a las 18:30
+    expect((await elegirHora(tokenCita, iso(dia(5), '10:00'))).body.error.code).toBe('HUECO_NO_DISPONIBLE'); // sábado
+    expect((await elegirHora(tokenCita, iso(dia(0), '10:10'))).body.error.code).toBe('HUECO_NO_DISPONIBLE'); // fuera del paso de 30 min
+    expect((await elegirHora(tokenCita, iso(dia(60), '10:00'))).body.error.code).toBe('FUERA_DE_PLAZO');
+  });
+
+  it('la familia elige: la cita se confirma y llega la plantilla con .ics', async () => {
+    const r = await elegirHora(tokenCita, iso(dia(1), '12:00'));
+    expect(r.status).toBe(200);
+    expect(r.body).toMatchObject({ cambio: false, estado: 'elegida' });
+
+    const pId = (await db.select().from(propuestasCita).where(eq(propuestasCita.solicitudId, lucia)))[0]!.id;
+    const fs = await db.select().from(franjasAgenda).where(eq(franjasAgenda.propuestaId, pId));
+    expect(fs.map((f) => [f.estado, f.inicio.toISOString()])).toEqual([['CONFIRMADA', iso(dia(1), '12:00')]]);
+    const disp = await request(app).get(`/api/agenda/disponibilidad?desde=${dia(1)}&hasta=${dia(1)}&duracion=60`).set(auth());
+    expect(disp.body.dias[0].huecos.find((h: { hora: string }) => h.hora === '12:00').disponible).toBe(false);
 
     await enviarCorreos();
     const m = ultimoPara('epena@example.com');
     expect(m.subject).toMatch(/^Entrevista de admisión · Lucía Márquez Peña · /);
     expect(m.html).toContain('Rogamos traigan el DNI'); // texto de la plantilla del mockup
     expect(m.html).toContain('Recuerden subir el boletín de notas');
-    expect(m.html).not.toContain('y el último boletín'); // lo pide el aviso solo si falta
+    expect(m.html).toContain('Presencial, con el equipo directivo');
     expect(m.attachments[0]!.filename).toBe('entrevista-albaydar.ics');
 
     const det = await request(app).get(`/api/solicitudes/${lucia}`).set(auth());
@@ -343,15 +365,17 @@ describe('Admisión y citación', () => {
     expect(cal.body.items.find((e: { solicitud: { id: string } }) => e.solicitud.id === lucia)).toMatchObject({ estadoEtiqueta: 'Confirmada', con: 'Equipo directivo' });
   });
 
-  it('dentro de las 24 h puede cambiar a otra de las fechas propuestas', async () => {
+  it('dentro de las 24 h puede cambiar a otra hora libre (su hora vuelve a la agenda)', async () => {
     const pagina = await request(app).get(`/api/public/citas/${tokenCita}`);
-    expect(pagina.body.estado).toBe('elegida');
-    expect(pagina.body.puedeCambiar).toBe(true);
-    const miercoles = pagina.body.slots[2];
-    const r = await request(app).post(`/api/public/citas/${tokenCita}/elegir`).send({ huecoId: miercoles.id });
+    expect(pagina.body).toMatchObject({ estado: 'elegida', puedeCambiar: true });
+    // Su propia hora no le cuenta como ocupada al cambiar.
+    expect((await huecosDe(tokenCita)).dias.find((d) => d.fecha === dia(1))!.huecos.map((x) => x.hora)).toContain('12:00');
+    const r = await elegirHora(tokenCita, iso(dia(2), '16:00'));
     expect(r.body.cambio).toBe(true);
     const [e] = await db.select().from(entrevistas).where(eq(entrevistas.solicitudId, lucia));
     expect(e).toMatchObject({ estado: 'REPROGRAMADA', secuenciaIcs: 1 });
+    const disp = await request(app).get(`/api/agenda/disponibilidad?desde=${dia(1)}&hasta=${dia(1)}&duracion=60`).set(auth());
+    expect(disp.body.dias[0].huecos.find((h: { hora: string }) => h.hora === '12:00').disponible).toBe(true);
     await enviarCorreos();
     expect(ultimoPara('epena@example.com').subject).toMatch(/^Nueva fecha de entrevista/);
   });
@@ -360,7 +384,7 @@ describe('Admisión y citación', () => {
     await db.update(propuestasCita).set({ confirmadaEn: sumarDias(new Date(), -1.05) }).where(eq(propuestasCita.solicitudId, lucia));
     const pagina = await request(app).get(`/api/public/citas/${tokenCita}`);
     expect(pagina.body.puedeCambiar).toBe(false);
-    const r = await request(app).post(`/api/public/citas/${tokenCita}/elegir`).send({ huecoId: pagina.body.slots[1].id });
+    const r = await elegirHora(tokenCita, iso(dia(1), '09:00'));
     expect(r.body.error.code).toBe('CAMBIO_FUERA_DE_PLAZO');
     const o = await request(app).post(`/api/public/citas/${tokenCita}/otra-franja`).send({ franja: 'Otro día', prefiereLlamada: false });
     expect(o.body.error.code).toBe('CAMBIO_FUERA_DE_PLAZO');
@@ -384,7 +408,7 @@ describe('Admisión y citación', () => {
     expect(m.html).not.toContain('Recuerden subir el boletín');
   });
 
-  it('"Ninguna me encaja": libera la fecha, anula en el calendario y avisa a secretaría', async () => {
+  it('"No encuentro hueco": libera la fecha, anula en el calendario y avisa a secretaría', async () => {
     const r = await request(app).post(`/api/public/citas/${tokenCita}/otra-franja`).send({ franja: 'Martes o jueves a partir de las 17:00', prefiereLlamada: true });
     expect(r.body.estado).toBe('alternativa');
     const activas = await db.select().from(franjasAgenda).where(and(sql`${franjasAgenda.estado} <> 'LIBERADA'`, eq(franjasAgenda.propuestaId, (await db.select().from(propuestasCita).where(eq(propuestasCita.solicitudId, lucia)))[0]!.id)));
@@ -394,8 +418,8 @@ describe('Admisión y citación', () => {
     expect(ultimoPara('epena@example.com').attachments[0]!.content.toString()).toContain('METHOD:CANCEL');
   });
 
-  it('"Proponer nuevas fechas" invalida el enlace anterior', async () => {
-    const r = await request(app).post(`/api/solicitudes/${lucia}/citar`).set(auth()).send({ inicios: [iso(dia(3), '17:00'), iso(dia(4), '08:00')], duracion: 45 });
+  it('volver a citar invalida el enlace anterior', async () => {
+    const r = await request(app).post(`/api/solicitudes/${lucia}/citar`).set(auth()).send({ duracion: 45 });
     expect(r.status).toBe(201);
     expect((await request(app).get(`/api/public/citas/${tokenCita}`)).body.error.code).toBe('PROPUESTA_SUSTITUIDA');
     await enviarCorreos();
@@ -409,7 +433,8 @@ describe('Admisión y citación', () => {
     await enviarCorreos();
     const m = ultimoPara('epena@example.com');
     expect(m.subject).toBe('Recordatorio: falta elegir la fecha de la entrevista de Lucía Márquez Peña');
-    expect(m.html).toContain('Se las tenemos reservadas');
+    expect(m.html).toContain('todavía no la han elegido');
+    expect(m.html).toContain('hasta el');
     expect((await request(app).get(`/api/public/citas/${tokenDe(m.text, '/cita')}`)).status).toBe(200);
   });
 
@@ -463,7 +488,7 @@ describe('Plantillas de correo (Comunicaciones)', () => {
 
   it('el siguiente correo del flujo usa la plantilla editada', async () => {
     const s = (await request(app).get('/api/solicitudes?q=Carmen').set(auth())).body.items[0];
-    const r = await request(app).post(`/api/solicitudes/${s.id}/citar`).set(auth()).send({ inicios: [iso(dia(4), '09:00')] });
+    const r = await request(app).post(`/api/solicitudes/${s.id}/citar`).set(auth()).send({ duracion: 45 });
     expect(r.status).toBe(201);
     await enviarCorreos();
     const m = ultimoPara('rsalas@example.com');
@@ -479,9 +504,9 @@ describe('Plantillas de correo (Comunicaciones)', () => {
     const del = await request(app).delete(`/api/comunicaciones/plantillas/${idPropuesta}`).set(auth());
     expect(del.body.aviso).toMatch(/imprescindible/);
     const s = (await request(app).get('/api/solicitudes?q=Carmen').set(auth())).body.items[0];
-    await request(app).post(`/api/solicitudes/${s.id}/citar`).set(auth()).send({ inicios: [iso(dia(4), '13:00')] });
+    await request(app).post(`/api/solicitudes/${s.id}/citar`).set(auth()).send({ duracion: 45 });
     await enviarCorreos();
-    expect(ultimoPara('rsalas@example.com').subject).toMatch(/^Fechas para la entrevista de admisión de Carmen/);
+    expect(ultimoPara('rsalas@example.com').subject).toMatch(/^Elijan la fecha de la entrevista de admisión de Carmen/);
   });
 
   it('crear una plantilla activada pasa la anterior del evento a borrador', async () => {
@@ -545,24 +570,22 @@ describe('Contrato con el front: bandeja, kanban y avisos', () => {
   });
 
   it('bandeja: cada solicitud trae sus comprobaciones y la propuesta vigente', async () => {
-    await request(app).post(`/api/solicitudes/${ana}/citar`).set(auth()).send({ inicios: [iso(dia(7), '10:00'), iso(dia(8), '10:00')], duracion: 45 });
+    await request(app).post(`/api/solicitudes/${ana}/citar`).set(auth()).send({ duracion: 45 });
     const bandeja = await request(app).get('/api/solicitudes?vista=bandeja&pageSize=200').set(auth());
     expect(bandeja.body.items.every((i: { revision: unknown }) => i.revision !== null)).toBe(true);
     const item = bandeja.body.items.find((i: { id: string }) => i.id === ana);
     expect(item.propuesta).toMatchObject({ estado: 'PENDIENTE', duracion: 45 });
-    expect(item.propuesta.fechas.map((f: { franja: string; estado: string }) => [f.franja, f.estado])).toEqual([
-      ['10:00 – 10:45', 'RESERVADA'],
-      ['10:00 – 10:45', 'RESERVADA'],
-    ]);
+    // Sin fechas reservadas: la familia elige (B1, 25/11/2026).
+    expect(item.propuesta.fechas).toEqual([]);
+    expect(item.propuesta.reservadasHasta).toBeTruthy();
     await enviarCorreos();
     tokenAna = tokenDe(ultimoPara('pcampos@example.com').text, '/cita');
   });
 
   it('elegir devuelve la cita completa, como GET /citas/:token', async () => {
     const pagina = await request(app).get(`/api/public/citas/${tokenAna}`);
-    const r = await request(app).post(`/api/public/citas/${tokenAna}/elegir`).send({ huecoId: pagina.body.slots[0].id });
+    const r = await elegirHora(tokenAna, iso(dia(7), '10:00'));
     expect(r.body).toMatchObject({ ref: pagina.body.ref, estado: 'elegida', cambio: false, puedeCambiar: true });
-    expect(r.body.slots[0]).toMatchObject({ elegido: true });
     expect(r.body.elegida.time).toBe('10:00 – 10:45');
   });
 
@@ -1331,12 +1354,12 @@ describe('Entrevista previa: «¿Ya tuvo entrevista? Sí» (paso 6 del diagrama)
     });
   });
 
-  it('anula las fechas que se le habían propuesto y las devuelve a la agenda', async () => {
+  it('anula el enlace para elegir fecha que se le había enviado', async () => {
     const id = await alta('Propuesta');
-    expect((await request(app).post(`/api/solicitudes/${id}/citar`).set(auth()).send({ inicios: [iso(dia(9), '10:00')], duracion: 45 })).status).toBe(201);
+    expect((await request(app).post(`/api/solicitudes/${id}/citar`).set(auth()).send({ duracion: 45 })).status).toBe(201);
     expect((await previa(id, { fecha: ayer })).status).toBe(201);
-    const disp = (await request(app).get(`/api/agenda/disponibilidad?desde=${dia(9)}&hasta=${dia(9)}&duracion=45`).set(auth())).body;
-    expect(disp.dias[0].huecos.find((h: { hora: string }) => h.hora === '10:00')).toMatchObject({ disponible: true });
+    const [p] = await db.select().from(propuestasCita).where(eq(propuestasCita.solicitudId, id));
+    expect(p!.estado).toBe('ANULADA');
   });
 
   it('nunca con fecha futura, ni incompleta, ni con la entrevista ya programada', async () => {
@@ -1365,12 +1388,11 @@ describe('La familia cancela su cita desde el enlace (reunión del 21/10/2026)',
           telefono: `+34 611 500 ${String(++telefono).padStart(3, '0')}`, centroProcedencia: 'IES Cancela', canal: 'PRESENCIAL', consentimientoPrivacidad: true,
         })
     ).body.id as string;
-    const cita = await request(app).post(`/api/solicitudes/${id}/citar`).set(auth()).send({ inicios: [iso(dia(dias), '09:00')], duracion: 45 });
+    const cita = await request(app).post(`/api/solicitudes/${id}/citar`).set(auth()).send({ duracion: 45 });
     expect(cita.status).toBe(201);
     await enviarCorreos();
     const token = tokenDe(ultimoPara(email(nombre)).text, '/cita');
-    const pagina = await request(app).get(`/api/public/citas/${token}`);
-    expect((await request(app).post(`/api/public/citas/${token}/elegir`).send({ huecoId: pagina.body.slots[0].id })).status).toBe(200);
+    expect((await elegirHora(token, iso(dia(dias), '09:00'))).status).toBe(200);
     return { id, token };
   }
 
@@ -1428,7 +1450,6 @@ describe('La familia cancela su cita desde el enlace (reunión del 21/10/2026)',
     const r = await request(app).post(`/api/public/citas/${token}/cancelar`).send({ motivo: 'Coincide con un viaje familiar.' });
     expect(r.status).toBe(200);
     expect(r.body).toMatchObject({ estado: 'cancelada', puedeCancelar: false, puedeCambiar: false });
-    expect(r.body.slots.every((s: { disponible: boolean }) => !s.disponible)).toBe(true);
 
     // La solicitud vuelve a la bandeja para proponer otras fechas y la hora queda libre.
     const ficha = (await request(app).get(`/api/solicitudes/${id}`).set(auth())).body;
@@ -1462,7 +1483,8 @@ describe('La familia cancela su cita desde el enlace (reunión del 21/10/2026)',
     expect((await request(app).post(`/api/public/citas/${token}/cancelar`).send({})).status).toBe(200);
     const pagina = await request(app).get(`/api/public/citas/${token}`);
     expect(pagina.status).toBe(200);
-    expect((await request(app).post(`/api/public/citas/${token}/elegir`).send({ huecoId: pagina.body.slots[0].id })).body.error.code).toBe('CITA_CANCELADA');
+    expect((await elegirHora(token, iso(dia(14), '11:00'))).body.error.code).toBe('CITA_CANCELADA');
+    expect((await request(app).get(`/api/public/citas/${token}/huecos`)).body.error.code).toBe('CITA_CANCELADA');
     expect((await request(app).post(`/api/public/citas/${token}/otra-franja`).send({ franja: 'Por la tarde' })).body.error.code).toBe('CITA_CANCELADA');
     expect((await request(app).post(`/api/public/citas/${token}/cancelar`).send({})).body.error.code).toBe('CITA_CANCELADA');
   });
@@ -1477,7 +1499,7 @@ describe('La familia cancela su cita desde el enlace (reunión del 21/10/2026)',
           telefono: '+34 611 500 900', centroProcedencia: 'IES Cancela', canal: 'PRESENCIAL', consentimientoPrivacidad: true,
         })
     ).body.id as string;
-    await request(app).post(`/api/solicitudes/${id}/citar`).set(auth()).send({ inicios: [iso(dia(15), '09:00')], duracion: 45 }); // martes
+    await request(app).post(`/api/solicitudes/${id}/citar`).set(auth()).send({ duracion: 45 });
     await enviarCorreos();
     const token = tokenDe(ultimoPara(email('Karen')).text, '/cita');
     expect((await request(app).get(`/api/public/citas/${token}`)).body.puedeCancelar).toBe(false);

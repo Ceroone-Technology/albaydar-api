@@ -6,6 +6,7 @@ import * as srv from './entrevistas.service';
 import { MAX_FILAS_EXPORTACION } from '../../lib/csv';
 import { COLUMNAS_ENTREVISTAS } from '../exportaciones/columnas';
 import { responderCsv } from '../exportaciones/exportar';
+import { despertarCalendario } from '../calendario/sincronizacion';
 
 const idParam = z.object({ id: z.string().uuid() });
 
@@ -31,5 +32,7 @@ entrevistasRouter.patch('/:id', gestion, validate({ params: idParam, body: srv.a
 });
 
 entrevistasRouter.post('/:id/cancelar', gestion, validate({ params: idParam, body: srv.cancelarBody }), async (req, res) => {
-  res.json(await srv.cancelar(v<typeof idParam>(req, 'params').id, v<typeof srv.cancelarBody>(req, 'body'), req.user!.id));
+  const r = await srv.cancelar(v<typeof idParam>(req, 'params').id, v<typeof srv.cancelarBody>(req, 'body'), req.user!.id);
+  despertarCalendario();
+  res.json(r);
 });

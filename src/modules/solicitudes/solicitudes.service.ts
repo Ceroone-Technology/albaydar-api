@@ -79,6 +79,7 @@ import type {
   solicitudInternaBody,
   solicitudPublicaBody,
 } from './solicitudes.schemas';
+import { entrevistadorasDePropuestas } from '../calendario/calendario.service';
 
 // ── Alta ────────────────────────────────────────────────────────────────────
 
@@ -360,6 +361,7 @@ async function enriquecer(filas: FilaResumen[], p: Permisos) {
         .orderBy(asc(franjasAgenda.inicio))
     : [];
   const conNotas = new Set(docs.map((d) => d.id));
+  const quienesEntrevistan = await entrevistadorasDePropuestas([...propuestaDe.values()].map((x) => x.id));
 
   return filas.map((f) => {
     const revision = revisiones.get(f.id)!;
@@ -378,6 +380,7 @@ async function enriquecer(filas: FilaResumen[], p: Permisos) {
             respondidaEn: pr.respondidaEn,
             reservadasHasta: pr.expiraEn,
             alternativa: pr.estado === 'OTRA_FRANJA' ? { franja: pr.franjaSolicitada, prefiereLlamada: pr.prefiereLlamada } : null,
+            entrevistadoras: quienesEntrevistan.get(pr.id) ?? [],
             fechas: huecos
               .filter((h) => h.propuestaId === pr.id)
               .map((h) => ({ id: h.id, inicio: h.inicio, fin: h.fin, dia: diaLargo(h.inicio), franja: franja(h.inicio, h.fin), estado: h.estado })),
@@ -539,7 +542,7 @@ export async function detalle(id: string, p: Permisos) {
     siguientes: siguientesEstados(s.estado, { ...p, puedeCitar: revision.puedeCitar, reservaPendiente: reservaAbierta(reserva) }),
     reserva,
     posicionEspera,
-    propuesta: propuesta ? { ...propuesta, huecos } : null,
+    propuesta: propuesta ? { ...propuesta, huecos, entrevistadoras: (await entrevistadorasDePropuestas([propuesta.id])).get(propuesta.id) ?? [] } : null,
     entrevista: entrevista ?? null,
     documentos: docs,
     correos,

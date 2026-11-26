@@ -1,12 +1,12 @@
 import { and, eq, gt, inArray, isNull, lt, lte } from 'drizzle-orm';
 import { CENTRO, env } from '../config/env';
-import { documentos, entrevistas, franjasAgenda, propuestasCita, tokensPublicos } from '../db/schema';
+import { documentos, entrevistas, propuestasCita, tokensPublicos } from '../db/schema';
 import { db, type Tx } from '../lib/db';
-import { diaLargo, fechaLocal, franja, hora, sumarDias } from '../lib/fechas';
+import { diaLargo, fechaLocal, hora, sumarDias } from '../lib/fechas';
 import { logger } from '../lib/logger';
 import { enviarEvento } from '../correo/enviar';
-import { boton, lista } from '../correo/plantillas';
-import { AVISO_NOTAS_HTML, liberarFranjas } from '../modules/citacion/citacion.service';
+import { boton } from '../correo/plantillas';
+import { AVISO_NOTAS_HTML, conQuien, liberarFranjas } from '../modules/citacion/citacion.service';
 import { cambiarEstado, crearToken, datosCorreo, obtenerSolicitud, registrarEvento, urlCita } from '../modules/solicitudes/comun';
 
 /**
@@ -41,22 +41,20 @@ export async function recordatoriosPropuesta(ahora = new Date()) {
         .where(and(eq(propuestasCita.id, id), isNull(propuestasCita.recordatorioEnviadoEn), eq(propuestasCita.estado, 'PENDIENTE')))
         .returning({ id: propuestasCita.id });
       if (!r.length) return;
-      const fs = await tx
-        .select()
-        .from(franjasAgenda)
-        .where(and(eq(franjasAgenda.propuestaId, id), eq(franjasAgenda.estado, 'RESERVADA'), gt(franjasAgenda.inicio, ahora)))
-        .orderBy(franjasAgenda.inicio);
-      if (!fs.length) return;
+      const [p] = await tx.select({ expiraEn: propuestasCita.expiraEn }).from(propuestasCita).where(eq(propuestasCita.id, id));
+      const plazo = diaLargo(p!.expiraEn).toLowerCase();
       const { s, via } = await obtenerSolicitud(tx, solicitudId);
       const enlace = await enlaceNuevo(tx, solicitudId, id);
       const enviado = await enviarEvento(tx, 'CITACION_RECORDATORIO', {
         para: s.email,
         vars: {
           ...datosCorreo(s, via),
-          fechas_propuestas: lista(fs.map((f) => `${diaLargo(f.inicio)} · ${franja(f.inicio, f.fin)}`)),
+          plazo,
+          // Plantillas editadas antes del 25/11/2026: donde iba la lista de fechas, el plazo.
+          fechas_propuestas: `<p>Pueden elegir el día y la hora hasta el <strong>${plazo}</strong>.</p>`,
           sala: CENTRO.entrevista.lugar,
           enlace,
-          boton: boton(enlace, 'Elegir la fecha'),
+          boton: boton(enlace, 'Elegir día y hora'),
         },
         solicitudId,
       });
@@ -101,7 +99,7 @@ export async function recordatoriosEntrevista(ahora = new Date()) {
           hora: hora(e.inicio),
           hora_fin: hora(e.fin),
           sala: e.lugar,
-          con: CENTRO.entrevista.con.toLowerCase(),
+          con: e.propuestaId ? await conQuien(tx, e.propuestaId) : `el ${CENTRO.entrevista.con.toLowerCase()}`,
           aviso_notas: notas ? '' : AVISO_NOTAS_HTML,
           enlace,
           boton: boton(enlace, 'Ver la cita'),
