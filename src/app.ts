@@ -16,6 +16,7 @@ import { crmRouter } from './modules/crm/crm.routes';
 import { indicadoresRouter } from './modules/indicadores/indicadores.routes';
 import { authRouter } from './modules/auth/auth.routes';
 import { calendarioRouter } from './modules/calendario/calendario.routes';
+import { dashboardRouter } from './modules/dashboard/dashboard.routes';
 import { catalogoRouter } from './modules/catalogo/catalogo.routes';
 import { cobrosRouter } from './modules/cobros/cobros.routes';
 import { esRutaDeFirma, matriculasRouter } from './modules/matricula/matricula.routes';
@@ -78,6 +79,7 @@ export function crearApp() {
     ['/interesados', crmRouter],
     ['/indicadores', indicadoresRouter],
     ['/calendario', calendarioRouter],
+    ['/dashboard', dashboardRouter],
   ];
   for (const [ruta, router] of privados) api.use(ruta, requireAuth, router);
 
