@@ -176,6 +176,13 @@
       "when": 1795579579015,
       "tag": "0024_eventos_calendario",
       "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1795972811338,
+      "tag": "0025_enlaces_entrevistadora",
+      "breakpoints": true
     }
   ]
 }

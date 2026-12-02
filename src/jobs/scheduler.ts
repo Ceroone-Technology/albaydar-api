@@ -5,6 +5,7 @@ import { liberarAtascados, procesarOutbox } from '../correo/outbox';
 import { recordatoriosPago, vencerReservas } from '../modules/reservas/reservas.service';
 import { caducarPropuestas, recordatoriosEntrevista, recordatoriosPropuesta } from './recordatorios';
 import { procesarCalendario } from '../modules/calendario/sincronizacion';
+import { avisosEntrevistadoras } from '../modules/entrevistas/enlace-entrevistadora';
 
 /**
  * Ejecuta una tarea solo si esta instancia consigue el candado de Postgres.
@@ -46,6 +47,8 @@ export function arrancarTareas(): () => void {
         logger.error({ err, tarea: 'calendario' }, 'Fallo en tarea programada');
       }
     }),
+    // Correo a la entrevistadora 10 minutos antes de la cita (27/11/2026): cada minuto.
+    cron.schedule('* * * * *', () => conCandado('avisos-entrevistadoras', () => avisosEntrevistadoras())),
     // Recordatorios y caducidades: cada 10 minutos
     cron.schedule('*/10 * * * *', () =>
       conCandado('recordatorios', async () => {

@@ -645,6 +645,36 @@ export const entrevistas = pgTable(
   ],
 );
 
+/**
+ * Enlace de la entrevistadora (acordado el 27/11/2026). 10 minutos antes de la cita le llega un
+ * correo con un enlace, sin login (las entrevistadoras no entran en la plataforma), para
+ * rellenar la ficha y registrar el resultado o «No se presentó». Hay una fila por cita,
+ * entrevistadora y hora avisada: si la cita cambia de hora, se avisa otra vez y el enlace
+ * anterior sigue valiendo. Del token solo se guarda el hash.
+ */
+export const enlacesEntrevistadora = pgTable(
+  'enlaces_entrevistadora',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    entrevistaId: uuid('entrevista_id')
+      .notNull()
+      .references(() => entrevistas.id, { onDelete: 'cascade' }),
+    entrevistadorId: uuid('entrevistador_id')
+      .notNull()
+      .references(() => entrevistadores.id),
+    /** Hora de inicio de la cita cuando se avisó. */
+    inicioAvisado: ts('inicio_avisado').notNull(),
+    tokenHash: text('token_hash').notNull().unique(),
+    expiraEn: ts('expira_en').notNull(),
+    ultimoUsoEn: ts('ultimo_uso_en'),
+    createdAt: creado(),
+  },
+  (t) => [
+    unique('enlaces_entrevistadora_aviso_uq').on(t.entrevistaId, t.entrevistadorId, t.inicioAvisado),
+    index('enlaces_entrevistadora_entrevista_idx').on(t.entrevistaId),
+  ],
+);
+
 // ── Enlaces públicos (sin login) ────────────────────────────────────────────
 
 /** Enlace personal enviado por correo (la familia no tiene cuenta). Solo se guarda su hash. */

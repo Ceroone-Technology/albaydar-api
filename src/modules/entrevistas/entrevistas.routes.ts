@@ -28,7 +28,7 @@ entrevistasRouter.get('/exportar', ver, validate({ query: srv.listarEntrevistasQ
 
 /** Marcar realizada / no presentada y notas de la entrevista. */
 entrevistasRouter.patch('/:id', gestion, validate({ params: idParam, body: srv.actualizarEntrevistaBody }), async (req, res) => {
-  res.json(await srv.actualizar(v<typeof idParam>(req, 'params').id, v<typeof srv.actualizarEntrevistaBody>(req, 'body'), req.user!.id));
+  res.json(await srv.actualizar(v<typeof idParam>(req, 'params').id, v<typeof srv.actualizarEntrevistaBody>(req, 'body'), { tipo: 'usuario', usuarioId: req.user!.id }));
 });
 
 entrevistasRouter.post('/:id/cancelar', gestion, validate({ params: idParam, body: srv.cancelarBody }), async (req, res) => {

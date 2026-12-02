@@ -12,12 +12,15 @@ import { matriculaPublicaRouter } from '../matricula/matricula.routes';
 import * as solicitudesSrv from '../solicitudes/solicitudes.service';
 import { completarBody, solicitudPublicaBody, tokenParam } from '../solicitudes/solicitudes.schemas';
 import { despertarCalendario } from '../calendario/sincronizacion';
+import * as enlaceEntrevistadora from '../entrevistas/enlace-entrevistadora';
+import { actualizarEntrevistaBody } from '../entrevistas/entrevistas.service';
 
 /**
  * Rutas sin login para la familia:
  *  - formulario "Albaydar Solicitud"
  *  - completar la solicitud desde el enlace
  *  - página "Albaydar Cita" (elegir fecha, otra franja, notas, .ics)
+ * y la ficha de la entrevista desde el enlace de la entrevistadora.
  */
 export const publicoRouter = Router();
 
@@ -125,4 +128,24 @@ publicoRouter.delete('/citas/:token/notas', limiteEnlace, validate({ params: tok
   const s = await citacion.solicitudDeToken(v<typeof tokenParam>(req, 'params').token);
   await documentosSrv.quitarNotas(s);
   res.status(204).end();
+});
+
+// ── Ficha de la entrevista, desde el enlace de la entrevistadora (27/11/2026) ──
+
+publicoRouter.get('/entrevistadora/:token', limiteEnlace, validate({ params: tokenParam }), async (req, res) => {
+  res.json(await enlaceEntrevistadora.verEnlace(v<typeof tokenParam>(req, 'params').token));
+});
+
+/** Ficha, nota y resultado (REALIZADA / NO_PRESENTADA), con las mismas reglas que en la plataforma. */
+publicoRouter.patch('/entrevistadora/:token', limiteEnlace, validate({ params: tokenParam, body: actualizarEntrevistaBody }), async (req, res) => {
+  res.json(await enlaceEntrevistadora.actualizarDesdeEnlace(v<typeof tokenParam>(req, 'params').token, v<typeof actualizarEntrevistaBody>(req, 'body')));
+});
+
+/** El boletín de notas que subió la familia. */
+publicoRouter.get('/entrevistadora/:token/boletin', limiteEnlace, validate({ params: tokenParam }), async (req, res) => {
+  const { doc, datos } = await enlaceEntrevistadora.boletinDesdeEnlace(v<typeof tokenParam>(req, 'params').token);
+  res.setHeader('Content-Type', doc.mime);
+  res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(doc.nombreOriginal)}`);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.send(datos);
 });

@@ -15,7 +15,7 @@ import { db } from '../../lib/db';
 import { badRequest, conflict, notFound } from '../../lib/errors';
 import { diaLargo, fechaLocal, franja, hora, horaLocalAUtc } from '../../lib/fechas';
 import { enviarEvento } from '../../correo/enviar';
-import { cambiarEstado, datosCorreo, obtenerSolicitud, registrarEvento } from '../solicitudes/comun';
+import { cambiarEstado, datosCorreo, obtenerSolicitud, registrarEvento, type Actor } from '../solicitudes/comun';
 import { ETIQUETA_ESTADO_ENTREVISTA, ETIQUETA_FAMILIA_VIA } from '../solicitudes/dominio';
 import { adjuntoIcs, cancelarEntrevista, liberarFranjas } from '../citacion/citacion.service';
 import { combinarFicha, erroresFicha, faltanParaRealizada, fichaEntrada } from './ficha';
@@ -158,7 +158,8 @@ export async function listar(q: z.infer<typeof listarEntrevistasQuery>) {
   return { items, pendientes };
 }
 
-export async function actualizar(id: string, d: z.infer<typeof actualizarEntrevistaBody>, usuarioId: string) {
+/** Secretaría desde la plataforma o la entrevistadora desde el enlace de su correo. */
+export async function actualizar(id: string, d: z.infer<typeof actualizarEntrevistaBody>, actor: Actor) {
   return db.transaction(async (tx) => {
     const [e] = await tx.select().from(entrevistas).where(eq(entrevistas.id, id)).for('update');
     if (!e) throw notFound('Entrevista no encontrada.');
@@ -190,7 +191,6 @@ export async function actualizar(id: string, d: z.infer<typeof actualizarEntrevi
       })
       .where(eq(entrevistas.id, id))
       .returning();
-    const actor = { tipo: 'usuario' as const, usuarioId };
     if (d.estado) {
       if (d.estado === 'REALIZADA' && s.estado === 'ENTREVISTA_PROGRAMADA') {
         await cambiarEstado(tx, s, 'ENTREVISTA_REALIZADA', actor, 'ENTREVISTA_REALIZADA', { entrevistaId: id });

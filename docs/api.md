@@ -347,6 +347,19 @@ La parte «Entrevista» y «Datos a rellenar por el centro» de la solicitud en 
 - **Realizada** (acordado el 05/11/2026): `estado: "REALIZADA"` exige `valoracion` y al menos un `entrevistados`; si falta, 400 `FICHA_INCOMPLETA` con `details.faltan` (`["valoracion", "entrevistados"]`) y no cambia nada. Una vez realizada, editar la ficha no puede vaciar esos dos. Las realizadas antes de la ficha pueden seguir editando solo `notas`.
 - `boletinEntregado` es el boletín entregado en mano; el subido por la familia ya consta como `notasRecibidas` / `notasSubidas`.
 
+### Enlace de la entrevistadora (27/11/2026)
+
+**10 minutos antes de cada cita**, cada entrevistadora de la propuesta que esté activa y tenga correo recibe `FICHA_ENTREVISTADORA`, con un enlace sin login a `/entrevista/:token`. Las que no tienen correo no lo reciben; las citas del «Equipo directivo» (sin entrevistadoras) tampoco. La tarea corre cada minuto. Si estaba parada, el aviso sale igualmente mientras la cita no haya terminado. Sale **una vez por entrevistadora y hora**: si la cita cambia de hora, se avisa de nuevo y el enlace anterior sigue valiendo. El correo no lleva `solicitudId` (no es un correo a la familia). En el historial de la solicitud queda `AVISO_ENTREVISTADORA`, con `detalle.entrevistadora` y `enviado`. El enlace caduca 7 días después de terminar la cita.
+
+| Método | Ruta | Descripción |
+|---|---|---|
+| GET | `/public/entrevistadora/:token` | `{ entrevistadora, con, entrevista: { inicio, fin, dia, franja, lugar, estado, notas, ficha, empezada }, solicitud: { codigo, alumna, familia, telefono, via, curso, ciclo, familiaVia, cursoNumero, centroProcedencia }, boletin: { id, nombre } \| null, hoy, centroTelefono }` |
+| PATCH | `/public/entrevistadora/:token` | El mismo cuerpo que `PATCH /entrevistas/:id` (`estado`, `notas`, `ficha`) y las mismas reglas: `ENTREVISTA_FUTURA`, `FICHA_INCOMPLETA`, `DATOS_INVALIDOS`, `ENTREVISTA_CANCELADA`. Devuelve lo mismo que el GET |
+| GET | `/public/entrevistadora/:token/boletin` | El boletín que subió la familia (inline); 404 `SIN_BOLETIN` |
+
+- **Errores del enlace:** 404 `ENLACE_NO_VALIDO`; 410 `ENLACE_CADUCADO`.
+- **Historial:** lo hecho desde el enlace queda con `actor: "entrevistadora"`, y en `GET /solicitudes/:id › eventos[].usuario` va su nombre.
+
 ## Evaluación y reserva de plaza
 
 **Importes siempre en céntimos** (enteros): `30000` = 300,00 €. Cada importe viene también como texto (`importeTexto`: "300,00 €", con espacio de no separación antes de €).
@@ -1002,6 +1015,7 @@ Módulo aparte con el permiso `indicadores.ver` (de serie: Dirección, y Adminis
 Base `PUBLIC_APP_URL`. Deben existir en Angular y ser públicas:
 
 - `/cita/:token` → página "Albaydar Cita"
+- `/entrevista/:token` → ficha de la entrevista, desde el correo de la entrevistadora
 - `/solicitud/completar/:token` → completar solicitud
 - `/matricula/:token` → asistente de matrícula de la familia
 - `/enrollments/:id` → matrícula en la plataforma (aviso a secretaría)

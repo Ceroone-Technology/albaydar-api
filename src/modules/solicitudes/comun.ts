@@ -21,7 +21,8 @@ import { alumnasPorContacto } from '../alumnado/alumnado.service';
 import { nombrePila, nombreVia } from './dominio';
 import { revisar, type EntradaRevision, type ResultadoRevision } from './revision';
 
-export type Actor = { tipo: 'usuario'; usuarioId: string } | { tipo: 'familia' } | { tipo: 'sistema' };
+/** La entrevistadora no tiene usuario: actúa desde el enlace de su correo y su nombre va en el detalle. */
+export type Actor = { tipo: 'usuario'; usuarioId: string } | { tipo: 'familia' } | { tipo: 'sistema' } | { tipo: 'entrevistadora'; nombre: string };
 
 /** Estados que consumen plaza de la vía. */
 export const ESTADOS_OCUPAN_PLAZA: EstadoSolicitud[] = ['ADMITIDA', 'PLAZA_RESERVADA', 'MATRICULADA'];
@@ -40,7 +41,7 @@ export async function registrarEvento(
     usuarioId: actor.tipo === 'usuario' ? actor.usuarioId : null,
     deEstado: extra.deEstado,
     aEstado: extra.aEstado,
-    detalle: extra.detalle,
+    detalle: actor.tipo === 'entrevistadora' ? { ...extra.detalle, entrevistadora: actor.nombre } : extra.detalle,
   });
 }
 

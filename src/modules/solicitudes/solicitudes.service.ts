@@ -481,7 +481,8 @@ export async function detalle(id: string, p: Permisos) {
       deEstado: solicitudEventos.deEstado,
       aEstado: solicitudEventos.aEstado,
       actor: solicitudEventos.actor,
-      usuario: usuarios.nombre,
+      // La entrevistadora no tiene usuario: su nombre va en el detalle.
+      usuario: sql<string | null>`coalesce(${usuarios.nombre}, ${solicitudEventos.detalle}->>'entrevistadora')`,
       detalle: solicitudEventos.detalle,
       fecha: solicitudEventos.createdAt,
     })

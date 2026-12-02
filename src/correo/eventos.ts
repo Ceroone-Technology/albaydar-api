@@ -23,7 +23,7 @@ export interface EventoDef {
   nombre: string;
   /** Cuándo se envía (texto que muestra la columna "Evento" del mockup). */
   cuando: string;
-  destinatario: 'familia' | 'secretaria';
+  destinatario: 'familia' | 'secretaria' | 'entrevistadora';
   /**
    * Lleva el enlace personal de la familia: si no hay plantilla activada,
    * se envía igualmente con la predeterminada para no romper el flujo.
@@ -269,6 +269,39 @@ export const EVENTOS: EventoDef[] = [
         '{{aviso_notas}}',
         p('¿No pueden venir? Desde su enlace pueden cancelar la cita y les propondremos otra fecha.'),
         '{{boton}}',
+      ].join('\n'),
+    },
+  },
+  {
+    clave: 'FICHA_ENTREVISTADORA',
+    nombre: 'Ficha de la entrevista, a la entrevistadora',
+    cuando: '10 minutos antes de la entrevista, a cada entrevistadora con correo',
+    destinatario: 'entrevistadora',
+    // Lleva su enlace: sin él no puede rellenar la ficha.
+    obligatorio: true,
+    disponible: true,
+    variables: [
+      v('entrevistadora', 'Nombre de la entrevistadora', 'Verónica Llamas'),
+      v('alumna', 'Nombre completo de la alumna', 'Lucía Márquez Peña'),
+      v('familia', 'Nombre completo de la madre, padre o tutor', 'Elena Peña Ríos'),
+      v('telefono', 'Teléfono de la familia', '+34 622 418 903'),
+      v('codigo', 'Código de la solicitud', 'B2027-0001'),
+      v('curso', 'Etapa y curso solicitados', 'Bachillerato 1º'),
+      ...ENTREVISTA,
+      v('centro_nombre', 'Nombre del centro', 'Centro Educativo Albaydar'),
+      v('enlace', 'Enlace a la ficha de la entrevista (URL)', 'https://app.albaydar.org/entrevista/abc123'),
+      v('boton', 'Botón con el enlace a la ficha', '<a href="#">Botón</a>', true),
+    ],
+    predeterminada: {
+      nombre: 'Ficha de la entrevista',
+      asunto: 'Entrevista a las {{hora}}: {{alumna}} · ficha',
+      cuerpoHtml: [
+        '<h2>Tu entrevista empieza en 10 minutos</h2>',
+        p('Hola, {{entrevistadora}}:'),
+        caja('<strong>{{alumna}}</strong> · {{curso}}<br>{{fecha_entrevista}} · {{hora}} – {{hora_fin}} · {{sala}}<br>Familia: {{familia}} · {{telefono}}'),
+        p('Desde este enlace puedes rellenar la ficha de la entrevista y, al terminar, registrar el resultado. Si la familia no viene, marca «No se presentó».'),
+        '{{boton}}',
+        p('El enlace es personal: no lo reenvíes.'),
       ].join('\n'),
     },
   },
