@@ -7,3 +7,8 @@ storage/uploads/*
 .env
 *.log
 coverage/
+
+# Claves de AWS y otras credenciales: nunca en el repositorio (ver deploy/README.md)
+*accessKeys*.csv
+*credentials*.csv
+*.pem

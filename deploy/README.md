@@ -2,6 +2,48 @@
 
 Patrón EC2 de Subvfy: una EC2 con Docker (API y PostgreSQL), CloudFront delante y ficheros en S3. La configuración de cada entorno vive en **SSM Parameter Store**, en `/albaydar/<entorno>/`, con `<entorno>` = `beta` o `produccion`. Nunca va en el repositorio ni en GitHub.
 
+## Acceso a AWS
+
+Los scripts y el CDK usan el perfil **`albaydar`** de la AWS CLI, en la región **`eu-west-1`** (Irlanda), dentro de la cuenta AWS de la empresa. **En este repositorio no hay ni habrá ninguna clave de acceso.**
+
+### Pedir el acceso
+
+1. Pídeselo a quien administra la cuenta AWS de la empresa (hoy, Omar). Cada persona tiene **su propio usuario IAM**, con **MFA obligatorio** y solo los permisos que necesita. No se comparten usuarios ni claves.
+2. La clave de acceso se descarga **una sola vez**, en un CSV desde la consola. En cuanto esté configurada (paso siguiente), **borra el CSV**. No lo guardes en el repositorio, en la carpeta del proyecto, en el correo ni en el chat.
+
+### Configurar el perfil
+
+```bash
+aws configure --profile albaydar
+#   AWS Access Key ID:     (la de tu CSV)
+#   AWS Secret Access Key: (la de tu CSV)
+#   Default region name:   eu-west-1
+#   Default output format: json
+
+# Comprobar que entra con tu usuario
+aws sts get-caller-identity --profile albaydar
+```
+
+La clave queda en `~/.aws/credentials`, fuera del repositorio. Después, cada comando se lanza con `AWS_PROFILE=albaydar …` (ver «Publicar una versión»).
+
+Para entrar en el servidor no hay SSH: se usa Session Manager. Hay que instalar el [plugin de Session Manager](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html) y lanzar `aws ssm start-session --target <id de la instancia>`. El id sale de las salidas del stack.
+
+### Dónde está cada secreto
+
+| Qué | Dónde |
+|---|---|
+| Tu clave de acceso a AWS | Solo en tu `~/.aws/credentials` |
+| Secretos de la aplicación (JWT, base de datos, SMTP…) | SSM Parameter Store, `/albaydar/<entorno>/` (ver abajo). El servidor los lee con su rol |
+| Contraseñas que se comparten entre personas (usuarios de la beta, cuentas del centro) | Gestor de contraseñas de la empresa |
+| Despliegue desde GitHub Actions | Sin claves: rol OIDC del stack, que solo admite la rama `develop` de los dos repos. Los workflows aún no están creados |
+
+### Reglas
+
+- **Nunca** subas a git una clave, un CSV de claves, un `.env` real ni el valor de un parámetro de SSM. Aunque luego se borre, queda en el historial y hay que rotar la clave.
+- Si una clave se filtra o se pierde el equipo: **desactívala** en IAM, crea otra y revisa CloudTrail. Avisa al administrador de la cuenta.
+- Quien deja el proyecto pierde el acceso: se borra su usuario IAM. No hay que rotar nada más.
+- Todo recurso creado a mano lleva las etiquetas de coste **`CLIENT=Albaydar`** y **`PROJECT_NAME=albaydar-gestion-academica`** (las del stack ya las llevan; ver `infra/README.md`).
+
 ## Scripts
 
 | Script | Dónde se ejecuta | Qué hace |
